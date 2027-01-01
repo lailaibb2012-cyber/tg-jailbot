@@ -24,13 +24,14 @@ async function ensureKeystore() {
   await run(`${q(need(T.keytool, 'keytool'))} -genkeypair -keystore ${q(KS)} -alias ${KS_ALIAS} -keyalg RSA -keysize 2048 -validity 10000 -storepass ${KS_PASS} -keypass ${KS_PASS} -dname "CN=Bot"`, { timeout: 60000 });
 }
 
-function buildManifest({ pkg, permissions = [] }) {
+function buildManifest({ pkg, permissions = [], icon = false }) {
   const perms = permissions.map((p) => `    <uses-permission android:name="${p}"/>`).join('\n');
+  const iconAttr = icon ? ' android:icon="@drawable/ic_launcher"' : '';
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="${pkg}" android:versionCode="1" android:versionName="1.0">
 ${perms}
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
-  <application android:label="@string/app_name" android:theme="@android:style/Theme.Material.Light">
+  <application android:label="@string/app_name"${iconAttr} android:theme="@android:style/Theme.Material.Light">
     <activity android:name=".MainActivity" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
@@ -94,7 +95,7 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'apk_build',
-      description: '从源码构建一个可安装的签名 APK。提供包名、应用名、MainActivity 的 Java 源码；可选额外文件（如其他 .java、res 下的 xml）和权限。成功后自动发到 Telegram。',
+      description: '从源码构建一个可安装的签名 APK（做应用/APP/软件/工具时用这个，不是只生成图片）。提供包名、应用名、MainActivity 的 Java 源码；icon 可填工作区里的图片路径当应用图标（如 uploads/photo-xxx.jpg，不填则自动用工作区最新的上传图片）。成功后自动发到 Telegram。',
       parameters: {
         type: 'object',
         properties: {
@@ -102,6 +103,7 @@ const TOOLS = [
           app_name: { type: 'string', description: '桌面显示的应用名' },
           code: { type: 'string', description: 'MainActivity.java 完整源码（package 行可写可不写）' },
           permissions: { type: 'array', items: { type: 'string' }, description: '如 ["android.permission.INTERNET"]' },
+          icon: { type: 'string', description: '应用图标图片路径（工作区相对路径，如 uploads/photo-123.jpg）。用户上传过照片当头像时直接填它；不填则自动用工作区最新的上传图片' },
           files: {
             type: 'array',
             description: '额外文件，路径相对项目根，如 {"path":"src/com/x/Foo.java","content":"..."}',
@@ -133,11 +135,51 @@ async function buildApk(args, ctx) {
   const stamp = Date.now().toString(36);
   const proj = path.join(cfg.workDir, 'apkbuild', `${pkg}-${stamp}`);
   await fsp.mkdir(path.join(proj, 'res', 'values'), { recursive: true });
+  await fsp.mkdir(path.join(proj, 'res', 'drawable'), { recursive: true });
   await fsp.mkdir(path.join(proj, 'src', ...pkg.split('.')), { recursive: true });
   await fsp.mkdir(path.join(proj, 'out'), { recursive: true });
   await fsp.mkdir(path.join(proj, 'out-dex'), { recursive: true });
 
-  await fsp.writeFile(path.join(proj, 'AndroidManifest.xml'), buildManifest({ pkg, permissions: args.permissions || [] }));
+  // 应用图标：优先用传入的 icon，否则用工作区最新上传的图片
+  let iconSrc = null;
+  if (args.icon) {
+    const cand = resolveAny(String(args.icon));
+    if (fs.existsSync(cand)) iconSrc = cand;
+  }
+  if (!iconSrc) {
+    try {
+      const uid = ctx?.userId;
+      if (uid) {
+        const { dirOf } = await import('../userspace.js');
+        const up = path.join(dirOf(uid), 'uploads');
+        if (fs.existsSync(up)) {
+          const imgs = fs.readdirSync(up)
+            .filter((f) => /\.(png|jpe?g|webp|bmp|gif)$/i.test(f))
+            .map((f) => ({ f, p: path.join(up, f), t: fs.statSync(path.join(up, f)).mtimeMs }))
+            .sort((a, b) => b.t - a.t);
+          if (imgs.length && Date.now() - imgs[0].t < 24 * 3600 * 1000) iconSrc = imgs[0].p;
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  let iconNote = '未设置图标';
+  if (iconSrc) {
+    const iconOut = path.join(proj, 'res', 'drawable', 'ic_launcher.png');
+    let converted = false;
+    try {
+      const { execFileSync } = await import('node:child_process');
+      const magick = ['magick', 'convert'].find((bin) => { try { execFileSync('sh', ['-c', 'command -v ' + bin], { stdio: 'ignore' }); return true; } catch { return false; } });
+      if (magick) {
+        execFileSync(magick, [iconSrc, '-resize', '192x192^', '-gravity', 'center', '-extent', '192x192', 'png:' + iconOut], { stdio: 'ignore', timeout: 30000 });
+        converted = true;
+      }
+    } catch { /* ignore */ }
+    if (!converted) {
+      try { fs.copyFileSync(iconSrc, iconOut); converted = true; } catch { /* ignore */ }
+    }
+    iconNote = converted ? '图标: ' + path.basename(iconSrc) : '图标处理失败';
+  }
+  await fsp.writeFile(path.join(proj, 'AndroidManifest.xml'), buildManifest({ pkg, permissions: args.permissions || [], icon: !!iconSrc }));
   await fsp.writeFile(path.join(proj, 'res', 'values', 'strings.xml'),
     `<?xml version="1.0" encoding="utf-8"?>\n<resources><string name="app_name">${appName.replace(/[<&>]/g, '')}</string></resources>`);
 
@@ -179,7 +221,7 @@ async function buildApk(args, ctx) {
     try { await ctx.tg.sendDocument(ctx.chatId, finalPath, `${appName} (${pkg})`); sent = '已发送到聊天。'; }
     catch (e) { sent = `发送失败: ${e.message}`; }
   }
-  return `✅ 构建成功\nAPK: ${finalPath}\n包名: ${pkg}\n大小: ${fs.statSync(finalPath).size} B\n${sent}\n${steps.join('\n')}`;
+  return `✅ 构建成功\nAPK: ${finalPath}\n包名: ${pkg}\n应用名: ${appName}\n${iconNote}\n大小: ${fs.statSync(finalPath).size} B\n${sent}\n${steps.join('\n')}`;
 }
 
 export default {

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cfg } from './config.js';
 import { Telegram, chunkText } from './telegram.js';
-import { chatCompletion, listModels } from './llm.js';
+import { chatCompletion, listModels, probeLlm } from './llm.js';
+import { startHealthMonitor, checkHealth, healthState, BACKUP_TASK_CAP } from './health.js';
 import { ALL_TOOLS, runTool } from './tools.js';
 import { buildSystemPrompt, currentPersona } from './persona.js';
 import { Session } from './memory.js';
@@ -137,6 +138,12 @@ fs.mkdirSync(imagesDir, { recursive: true });
 
 function effectiveModel(st) {
   const m = String(st.llmModel || '');
+  if (st.useBackup) {
+    const bm = String(cfg.llmBackupModel || '');
+    // 备用线路如果配的是接口不存在的模型名（如 claude-*），统一用主模型名
+    if (bm && !/claude|sonnet/i.test(bm)) return bm;
+    return cfg.llmModel;
+  }
   return m && !m.startsWith('deepseek-') ? m : cfg.llmModel;
 }
 
@@ -261,14 +268,14 @@ async function handleCallback(cq) {
     if (!adminMode.has(userId)) { await tg.editMessageText(chatId, cq.message.message_id, '⛔ 你不在管理员模式'); return; }
     const act = cq.data.slice(4);
     if (act === 'backupapi') {
-      const st = saveSettings({ useBackup: true, llmModel: cfg.llmBackupModel });
-      const notice = '⚠️ 主模型发生故障，已切换备用线路。\n可能会出现少量故障，请稍后重试。';
+      saveSettings({ useBackup: true });
+      const notice = '⚠️ 主模型发生故障，已切换备用线路。\n可能会出现少量故障，请稍后重试。\n（备用线路下每个任务上限 1000 万 token）';
       await notifyApiSwitch(notice);
       await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切换备用 API\n已向所有用户和官方群发送通知。', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回菜单', callback_data: 'menu:0' }]] } });
       return;
     }
     if (act === 'mainapi') {
-      saveSettings({ useBackup: false, llmModel: cfg.llmModel });
+      saveSettings({ useBackup: false });
       const notice = '✅ 主模型线路已恢复，已切回主 API。';
       await notifyApiSwitch(notice);
       await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切回主 API\n已向所有用户和官方群发送通知。', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回菜单', callback_data: 'menu:0' }]] } });
@@ -1072,7 +1079,7 @@ async function handleMessage(msg) {
 
       case '/status':
         return sendChunks(chatId, [
-          `模型：${st.llmModel}`,
+          `模型：${st.llmModel}${st.useBackup ? '（备用线路）' : ''}`,
           `模式：${sess.creative ? '创作' : '破甲'} · ${sess.brief ? '精简' : '工程'}`,
           `工具：on`,
           `余额：${fmt(user.balance)} token`,
@@ -1225,13 +1232,20 @@ async function handleMessage(msg) {
       }
       res = gated.value;
       if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
+      if (getSettings().useBackup && turnCharged >= BACKUP_TASK_CAP) {
+        ok = false;
+        if (statusId) await tg.deleteMessage(chatId, statusId);
+        sess.save();
+        await sendChunks(chatId, '⚠️ 当前在备用线路上，本任务已用满 1000 万 token 上限，已停止。\n主线路恢复后会自动切回，再发「继续」就能接着做。');
+        return;
+      }
       let choice = res.choices[0].message;
       let calls = choice.tool_calls || [];
 
       // 只思考不出正文（内容为空且没工具调用）→ 关掉思考重试一次
       if (!calls.length && !String(choice.content || '').trim()) {
         console.warn('[empty] 模型只输出思考，重试一次');
-        const g2 = await gate.run(() => chatCompletion(messages, { model: st.llmModel, tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096, signal: ac.signal, timeoutMs: 60000 }));
+        const g2 = await gate.run(() => chatCompletion(messages, { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096, signal: ac.signal, timeoutMs: 60000 }));
         if (g2.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
         res = g2.value;
         if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
@@ -1286,7 +1300,7 @@ async function handleMessage(msg) {
       steps.push('整理最终答复…');
       renderStatus();
       const msgs = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages, { role: 'user', content: '（系统提示）请根据以上工具结果，直接输出最终答复，不要再调用工具。' }];
-      const gs = await gate.run(() => chatCompletion(msgs, { model: st.llmModel, tools: undefined, signal: ac.signal }));
+      const gs = await gate.run(() => chatCompletion(msgs, { model: effectiveModel(st), tools: undefined, signal: ac.signal }));
       if (gs.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
       const res = gs.value;
       if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
@@ -1513,6 +1527,8 @@ async function main() {
   try { const n = cleanupOldFiles(7); if (n) console.log('[workspace] 清理过期文件', n, '个'); } catch {}
   scheduleRestartNotice();
   startDataSync(30000);
+  startHealthMonitor(notifyApiSwitch);
+  console.log('[health] 主线路健康检测已开启：每 15 分钟一次');
 
   let offset = 0;
   for (;;) {

@@ -2,6 +2,26 @@
 import { cfg } from './config.js';
 import { getSettings } from './settings.js';
 
+function chooseModel(st, requested) {
+  let mdl = requested || st.llmModel || (st.useBackup ? cfg.llmBackupModel : cfg.llmModel);
+  // 当前接口没有 claude-sonnet-5-6，备用 key 统一使用接口已有的主模型名。
+  if (st.useBackup && /claude|sonnet/i.test(String(mdl))) mdl = cfg.llmModel;
+  return mdl;
+}
+
+async function requestCompletion(url, key, body, signal) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = null; }
+  return { res, text, data };
+}
+
 export async function chatCompletion(messages, {
   model,
   tools,
@@ -14,7 +34,7 @@ export async function chatCompletion(messages, {
   const st = getSettings();
   const base = String(st.llmBase || cfg.llmBase).replace(/\/+$/, '');
   const key = st.useBackup ? (cfg.llmBackupKey || st.llmKey || cfg.llmKey) : (st.llmKey || cfg.llmKey);
-  const mdl = model || (st.llmModel || (st.useBackup ? cfg.llmBackupModel : cfg.llmModel));
+  const mdl = chooseModel(st, model);
   const body = {
     model: mdl,
     messages,
@@ -32,25 +52,30 @@ export async function chatCompletion(messages, {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   if (signal) { if (signal.aborted) ctrl.abort(); else signal.addEventListener('abort', () => ctrl.abort(), { once: true }); }
   try {
-    const res = await fetch(`${base}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${key}`,
-      },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-    const text = await res.text();
-    let data;
-    try { data = JSON.parse(text); } catch { data = null; }
+    let result;
+    try {
+      result = await requestCompletion(`${base}/chat/completions`, key, body, ctrl.signal);
+    } catch (e) {
+      // 主线路网络失败 → 用备用 key 再试一次，用户无需手动切换也能拿到回复
+      if (!st.useBackup && cfg.llmBackupKey && !ctrl.signal.aborted) {
+        const fb = await requestCompletion(`${base}/chat/completions`, cfg.llmBackupKey, { ...body, model: cfg.llmModel }, ctrl.signal);
+        if (fb.res.ok && fb.data?.choices?.[0]?.message) return fb.data;
+      }
+      throw e;
+    }
+
+    const { res, text, data } = result;
     if (!res.ok || !data) {
       const msg = data?.error?.message || text.slice(0, 500) || `HTTP ${res.status}`;
-      if ((res.status === 401 || res.status === 403 || res.status === 429) && cfg.llmBackupKey && key !== cfg.llmBackupKey) {
-        const backup = await fetch(`${base}/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.llmBackupKey}` }, body: JSON.stringify(body), signal: ctrl.signal });
-        const bt = await backup.text();
-        let bd; try { bd = JSON.parse(bt); } catch { bd = null; }
-        if (backup.ok && bd?.choices?.[0]?.message) return bd;
+      // 备用线路配的模型名（如 claude-sonnet-5-6）接口不存在 → 换成主模型名重试
+      if (st.useBackup && mdl !== cfg.llmModel && !ctrl.signal.aborted) {
+        const retry = await requestCompletion(`${base}/chat/completions`, key, { ...body, model: cfg.llmModel }, ctrl.signal);
+        if (retry.res.ok && retry.data?.choices?.[0]?.message) return retry.data;
+      }
+      // 主 key 鉴权 / 限流 / 5xx → 备用 key 兜底
+      if (!st.useBackup && cfg.llmBackupKey && key !== cfg.llmBackupKey && !ctrl.signal.aborted) {
+        const fb = await requestCompletion(`${base}/chat/completions`, cfg.llmBackupKey, { ...body, model: cfg.llmModel }, ctrl.signal);
+        if (fb.res.ok && fb.data?.choices?.[0]?.message) return fb.data;
       }
       throw new Error(`LLM 接口错误 ${res.status}: ${msg}`);
     }
@@ -60,6 +85,32 @@ export async function chatCompletion(messages, {
     return data;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// 线路健康探测：用极短请求确认指定 key + 模型能正常回答
+export async function probeLlm({ backup = false, timeoutMs = 15000 } = {}) {
+  const st = getSettings();
+  const base = String(st.llmBase || cfg.llmBase).replace(/\/+$/, '');
+  const key = backup ? (cfg.llmBackupKey || '') : (st.llmKey || cfg.llmKey || '');
+  let model = backup ? (cfg.llmBackupModel || cfg.llmModel) : cfg.llmModel;
+  if (backup && /claude|sonnet/i.test(String(model))) model = cfg.llmModel;
+  if (!key || !base || !model) return { ok: false, error: '线路配置不完整', model };
+  try {
+    const r = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: '只回复 ok' }], max_tokens: 8, temperature: 0 }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await r.text();
+    let data = null; try { data = JSON.parse(text); } catch { /* ignore */ }
+    if (!r.ok || !data?.choices?.[0]?.message) {
+      return { ok: false, status: r.status, error: data?.error?.message || text.slice(0, 180), model };
+    }
+    return { ok: true, status: r.status, model };
+  } catch (e) {
+    return { ok: false, error: e.message, model };
   }
 }
 
