@@ -477,6 +477,11 @@ function chargeStep(userId, tokens) {
   if (n > 0) spend(userId, n);
 }
 
+async function sendBillingNote(chatId, userId, charged) {
+  const bal = getUser(userId).balance;
+  await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
+}
+
 async function replyWithStatus(chatId, statusId, finalText) {
   const parts = chunkText(ensureOverseasNote(finalText));
   if (statusId) {
@@ -1162,6 +1167,7 @@ async function handleMessage(msg) {
       const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE);
       spend(userId, used);
       addUsage(userId, { tokens: used, note: '[图片] ' + prompt });
+      await sendBillingNote(chatId, userId, used);
     } catch (e) {
       console.error('[vision]', e);
       await sendChunks(chatId, '❌ 这张图暂时读不出来：' + (e.message || e) + '\n图片已经存在工作区，稍后可以让我再看。');
@@ -1335,7 +1341,10 @@ async function handleMessage(msg) {
         else if (diff < 0) addTokens(userId, -diff);
       }
     }
-    if (ok) addUsage(userId, { tokens: bill, note: text });
+    if (ok) {
+      addUsage(userId, { tokens: bill, note: text });
+      await sendBillingNote(chatId, userId, bill);
+    }
   } catch (e) {
     if (ac.signal.aborted) {
       ok = false;
