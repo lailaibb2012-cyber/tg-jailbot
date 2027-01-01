@@ -1,0 +1,12 @@
+{
+  "name": "tg-jailbot",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "零依赖 Telegram 破甲 AI 聊天 Bot（带 shell/文件/网络工具）",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node --check src/index.js"
+  }
+}

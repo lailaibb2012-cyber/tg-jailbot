@@ -1,0 +1,101 @@
+name: tg-jailbot
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Write .env
+        run: |
+          cat > .env <<EOT
+          TELEGRAM_BOT_TOKEN=${{ vars.TELEGRAM_BOT_TOKEN }}
+          LLM_BASE_URL=${{ vars.LLM_BASE_URL }}
+          LLM_API_KEY=${{ vars.LLM_API_KEY }}
+          LLM_API_KEY_BACKUP=${{ vars.LLM_API_KEY_BACKUP }}
+          LLM_BACKUP_MODEL=${{ vars.LLM_BACKUP_MODEL }}
+          LLM_MODEL=${{ vars.LLM_MODEL }}
+          ALLOWED_USERS=${{ vars.ALLOWED_USERS }}
+          LLM_VISION_MODEL=${{ vars.LLM_VISION_MODEL }}
+          MAX_TOOL_STEPS=200
+          MAX_TOKENS=16384
+          REASONING_EFFORT=minimal
+          DAILY_TOKENS=1000000
+          EOT
+
+      - name: Clone private data repo
+        env:
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${DATA_TOKEN}@github.com/${{ github.repository_owner }}/tg-jailbot-data.git" data
+          cd data
+          git config user.email bot@local
+          git config user.name bot
+
+      - name: Run bot (~5h45m)
+        env:
+          RUN_MINUTES: 344
+        run: |
+          sync_data() {
+            cd data
+            git add -A
+            git commit -m "data: $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
+            git push -q origin HEAD:main || true
+            cd ..
+          }
+          node src/index.js > bot.log 2>&1 &
+          PID=$!
+          i=0
+          while [ $i -lt 180 ]; do
+            sleep 120
+            i=$((i+1))
+            if ! kill -0 $PID 2>/dev/null; then
+              if [ -f data/shutdown.flag ]; then break; fi
+              node src/index.js >> bot.log 2>&1 &
+              PID=$!
+            fi
+            if [ $((i % 8)) -eq 0 ]; then sync_data; fi
+          done
+          kill $PID 2>/dev/null || true
+          sync_data
+          tail -n 30 bot.log
+
+      - name: Final data commit
+        if: always()
+        env:
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: |
+          cd data
+          git add -A
+          git commit -m "data: $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
+          git push -q origin HEAD:main || true
+
+      - name: Resume immediately after scheduled restart
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: |
+          if [ ! -f data/shutdown.flag ]; then
+            echo "非计划内结束，不续跑"
+            exit 0
+          fi
+          echo "检测到计划内重启，1 分钟后自动续跑"
+          sleep 60
+          curl -s -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
+            -d '{"ref":"main"}'

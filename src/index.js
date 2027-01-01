@@ -1,0 +1,1261 @@
+// 入口：Telegram 长轮询 + 破甲对话 + 额度系统
+import fs from 'node:fs';
+import path from 'node:path';
+import { cfg } from './config.js';
+import { Telegram, chunkText } from './telegram.js';
+import { chatCompletion, listModels } from './llm.js';
+import { ALL_TOOLS, runTool } from './tools.js';
+import { buildSystemPrompt, currentPersona } from './persona.js';
+import { Session } from './memory.js';
+import { getUser, checkin, spend, addTokens, allBalances, fmt, estimateTokens } from './credits.js';
+import { redeem } from './redeem.js';
+import { addDeploySlots, slotsOf, listSites } from './deploy.js';
+import { getLoads, loadSkill, unloadSkill, addPlugin, delPlugin } from './loads.js';
+import { getUserTokens, setUserTokens } from './usertokens.js';
+import { inviteLink, recordInvite, inviteCount, claimMilestones, milestoneStatus } from './refs.js';
+import { addUsage, listUsage } from './usage.js';
+import { usageOf, quotaOf, fmtBytes, cleanupOldFiles, dirOf } from './userspace.js';
+import * as gate from './gate.js';
+import { migrateIfNeeded } from './migrate.js';
+import { importPending } from './pendingcodes.js';
+import { addGroup, listGroups } from './groups.js';
+import { getSettings, saveSettings } from './settings.js';
+import { recordTurn } from './metrics.js';
+import { extractAndSendFiles } from './files.js';
+import { pluginInfo } from './plugins/index.js';
+import { scan, skillInfo } from './plugins/skill.js';
+import { runShellDirect, tgDownloadFile } from './helpers.js';
+
+const tg = new Telegram(cfg.token);
+const sessions = new Map();
+const queues = new Map();
+const pendingRedeem = new Set();
+const pendingPrivate = new Set();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'maomao888';
+const ADMIN_FILE = 'data/adminmode.json';
+let adminMode = new Set();
+try { adminMode = new Set(JSON.parse(fs.readFileSync(ADMIN_FILE, 'utf8'))); } catch {}
+const pendingAdminAuth = new Set();
+const pendingAdminInput = new Map(); // userId -> 'adj_id' | 'adj_amount' | 'logs' | 'promo'
+const pendingAdj = new Map(); // userId -> { id, sign }
+function saveAdminMode() { try { fs.writeFileSync(ADMIN_FILE, JSON.stringify([...adminMode])); } catch {} }
+const ADMIN_ITEMS = [
+  { label: '📊 统计', cb: 'adm:stats' },
+  { label: '🔁 切换备用 API', cb: 'adm:backupapi' },
+  { label: '↩️ 切回主 API', cb: 'adm:mainapi' },
+  { label: '👥 用户列表', cb: 'adm:users' },
+  { label: '🎁 快速生成码', cb: 'adm:newcode' },
+  { label: '🎲 自定义兑换码', cb: 'adm:customcode' },
+  { label: '💰 调整 token', cb: 'adm:adj' },
+  { label: '📜 聊天记录', cb: 'adm:logs' },
+  { label: '📢 群发宣传', cb: 'adm:promo' },
+  { label: '🔄 刷新', cb: 'menu:0' },
+  { label: '📝 自定义群宣', cb: 'adm:custompromo' },
+  { label: '🚪 退出管理员', cb: 'adm:exit' },
+];
+const ADMIN_TEXT = '🛡 管理员模式（仅你可见）\n选择操作：';
+const running = new Map();
+const pendingInput = new Map(); // chatId -> [{text, ts, consumed}]
+function addPending(chatId, text) {
+  const arr = pendingInput.get(chatId) || [];
+  arr.push({ text, ts: Date.now(), consumed: false });
+  pendingInput.set(chatId, arr);
+}
+function drainPending(chatId) {
+  const arr = (pendingInput.get(chatId) || []).filter((x) => Date.now() - x.ts < 300000);
+  if (arr.length) pendingInput.set(chatId, arr);
+  const out = arr.filter((x) => !x.consumed);
+  out.forEach((x) => { x.consumed = true; });
+  return out.map((x) => x.text);
+}
+function takeConsumed(chatId, text) {
+  const arr = pendingInput.get(chatId) || [];
+  const i = arr.findIndex((x) => x.consumed && x.text === text);
+  if (i < 0) return false;
+  arr.splice(i, 1);
+  if (!arr.length) pendingInput.delete(chatId);
+  return true;
+}
+
+const MENU_CMDS = [
+  { label: '🏠 主菜单', cmd: '/start' },
+  { label: '❓ 帮助', cmd: '/help' },
+  { label: '📖 全部命令', cmd: '/help all' },
+  { label: '🎛 精简 / 工程模式', cmd: '/mode' },
+  { label: '🖥 伺服器名额', cmd: '/slots' },
+  { label: '📅 签到', cmd: '/checkin' },
+  { label: '💰 余额', cmd: '/balance' },
+  { label: '🎁 兑换码', cmd: '/redeem' },
+  { label: '💳 充值余额', cmd: '/recharge' },
+  { label: '📊 使用记录', cmd: '/usage' },
+  { label: '🗂 我的工作区', cmd: '/workspace' },
+  { label: '🔗 邀请好友', cmd: '/invite' },
+  { label: '👥 官方群 +100万', cmd: '/joingroup' },
+  { label: '🔄 换模型', cmd: '/model' },
+  { label: '✍️ 创作模式', cmd: '/creative' },
+  { label: '🔓 破甲模式', cmd: '/normal' },
+  { label: '🧹 清空记忆', cmd: '/new' },
+  { label: '📊 状态', cmd: '/status' },
+  { label: '🆔 我的ID', cmd: '/id' },
+  { label: '🔌 插件列表', cmd: '/plugins' },
+  { label: '🎒 可用技能', cmd: '/skill' },
+  { label: '📥 加载技能', cmd: '/load' },
+  { label: '📤 卸载技能', cmd: '/unload' },
+  { label: '📦 我加载的', cmd: '/loads' },
+  { label: '➕ 加插件', cmd: '/addplugin' },
+  { label: '🗑 删插件', cmd: '/delplugin' },
+  { label: '💻 执行命令', cmd: '/sh' },
+  { label: '🔑 我的令牌', cmd: '/token' },
+];
+
+function menuPage(page, userId) {
+  const per = 4;
+  const all = [
+    ...MENU_CMDS.map((it) => ({ label: it.label, cb: 'quick:' + it.cmd })),
+    ...(userId && adminMode.has(userId) ? ADMIN_ITEMS.map((it) => ({ label: '🛡 ' + it.label, cb: it.cb === 'admp:0' ? 'menu:0' : it.cb })) : []),
+  ];
+  const total = Math.ceil(all.length / per);
+  const p = Math.max(0, Math.min(total - 1, Number(page) || 0));
+  const items = all.slice(p * per, p * per + per);
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2) {
+    rows.push(items.slice(i, i + 2).map((it) => ({ text: it.label, callback_data: it.cb })));
+  }
+  const nav = [];
+  if (p > 0) nav.push({ text: '⬅️ 上一页', callback_data: 'menu:' + (p - 1) });
+  if (p < total - 1) nav.push({ text: '下一页 ➡️', callback_data: 'menu:' + (p + 1) });
+  if (nav.length) rows.push(nav);
+  return { rows, page: p, total };
+}
+const imagesDir = path.join(cfg.dataDir, 'images');
+fs.mkdirSync(imagesDir, { recursive: true });
+
+function effectiveModel(st) {
+  const m = String(st.llmModel || '');
+  return m && !m.startsWith('deepseek-') ? m : cfg.llmModel;
+}
+
+const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
+const TOKEN_RATE = 3;
+const OVERDRAFT = 1000000; // 最多可透支 1,000,000 token // 计费倍率（对外不展示倍率）
+
+const getSession = (chatId) => {
+  if (!sessions.has(chatId)) sessions.set(chatId, new Session(chatId));
+  return sessions.get(chatId);
+};
+
+const allowed = (userId) => !cfg.allowedUsers.length || cfg.allowedUsers.includes(userId);
+
+async function doRedeem(chatId, userId, code) {
+  const r = redeem(userId, code);
+  if (!r.ok) return tg.sendMessage(chatId, `❌ ${r.reason}`);
+  if (r.kind === 'deploy') {
+    addDeploySlots(userId, r.amount);
+    return tg.sendMessage(chatId, `🎉 兑换成功！+${r.amount} 个挂伺服器名额`);
+  }
+  const bal = addTokens(userId, r.amount);
+  return tg.sendMessage(chatId, `🎉 兑换成功！+${fmt(r.amount)} token\n当前余额：${fmt(bal)} token`);
+}
+
+async function notifyApiSwitch(text) {
+  const users = allBalances();
+  for (const u of users) await tg.sendMessage(u.id, text).catch(() => null);
+  for (const g of listGroups()) await tg.sendMessage(g.id, text).catch(() => null);
+}
+
+async function handleCallback(cq) {
+  const chatId = cq.message?.chat?.id;
+  const userId = cq.from?.id;
+  if (!chatId || !allowed(userId)) return tg.answerCallbackQuery(cq.id).catch(() => null);
+  await tg.answerCallbackQuery(cq.id).catch(() => null);
+  if (cq.data?.startsWith('skp:')) {
+    await tg.editMessageReplyMarkup(chatId, cq.message.message_id, { inline_keyboard: skillMenu(cq.data.slice(4)) });
+    return;
+  }
+  if (cq.data === 'continue') {
+    await handleMessage({ chat: { id: chatId }, from: { id: userId }, text: '继续' });
+    return;
+  }
+  if (cq.data === 'sklist') {
+    await tg.editMessageText(chatId, cq.message.message_id, skillListText(), { reply_markup: { inline_keyboard: skillMenu(0) } });
+    return;
+  }
+  if (cq.data?.startsWith('skd:')) {
+    const info = skillInfo(cq.data.slice(4));
+    if (!info) return;
+    const txt = '🎒 ' + info.title + '（' + info.name + '）\n\n' + info.desc + '\n\n📁 包含：' + info.files.slice(0, 12).join('、') + '\n\n加载：/load ' + info.name;
+    await tg.editMessageText(chatId, cq.message.message_id, txt, {
+      reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回技能列表', callback_data: 'sklist' }]] },
+    });
+    return;
+  }
+  if (cq.data === 'plglist') {
+    await tg.editMessageText(chatId, cq.message.message_id, '🔌 已装插件（共 ' + pluginInfo().length + ' 个）\n点按钮看每个插件的工具', { reply_markup: { inline_keyboard: pluginMenu() } });
+    return;
+  }
+  if (cq.data?.startsWith('plg:')) {
+    const name = cq.data.slice(4);
+    const p = pluginInfo().find((x) => x.name === name);
+    if (!p) return;
+    const txt = '🔌 插件：' + p.name + '\n文件：' + p.file + '\n\n工具（' + p.tools.length + '）：\n' + p.tools.map((t) => '• ' + t).join('\n');
+    await tg.editMessageText(chatId, cq.message.message_id, txt, {
+      reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回插件列表', callback_data: 'plglist' }]] },
+    });
+    return;
+  }
+  if (cq.data === 'joinclaim') {
+    if (joinClaimed(userId)) {
+      await tg.answerCallbackQuery(cq.id, '你已经领过啦').catch(() => null);
+      return;
+    }
+    markJoinClaimed(userId);
+    const bal = addTokens(userId, 1000000);
+    await tg.answerCallbackQuery(cq.id, '领取成功 +1,000,000 token').catch(() => null);
+    await tg.sendMessage(chatId, '🎉 已领取官方群奖励：+1,000,000 token\n当前余额：' + fmt(bal) + ' token').catch(() => null);
+    return;
+  }
+  if (cq.data?.startsWith('adjadd:') || cq.data?.startsWith('adjsub:')) {
+    const sign = cq.data.startsWith('adjadd:') ? '+' : '-';
+    const id = cq.data.split(':')[1];
+    pendingAdj.set(userId, { id, sign });
+    pendingAdminInput.set(userId, 'adj_amount');
+    await tg.answerCallbackQuery(cq.id).catch(() => null);
+    await tg.sendMessage(chatId, (sign === '+' ? '➕ 要加多少 token？' : '➖ 要减多少 token？') + '（用户 ' + id + '）');
+    return;
+  }
+  if (cq.data?.startsWith('adm:')) {
+    if (!adminMode.has(userId)) { await tg.editMessageText(chatId, cq.message.message_id, '⛔ 你不在管理员模式'); return; }
+    const act = cq.data.slice(4);
+    if (act === 'backupapi') {
+      const st = saveSettings({ useBackup: true, llmModel: cfg.llmBackupModel });
+      const notice = '⚠️ 主模型发生故障，已切换备用线路。\n可能会出现少量故障，请稍后重试。';
+      await notifyApiSwitch(notice);
+      await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切换备用 API\n已向所有用户和官方群发送通知。', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回菜单', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'mainapi') {
+      saveSettings({ useBackup: false, llmModel: cfg.llmModel });
+      const notice = '✅ 主模型线路已恢复，已切回主 API。';
+      await notifyApiSwitch(notice);
+      await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切回主 API\n已向所有用户和官方群发送通知。', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回菜单', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'exit') {
+      adminMode.delete(userId);
+      saveAdminMode();
+      await tg.editMessageText(chatId, cq.message.message_id, '🚪 已退出管理员模式，回到普通用户。', { reply_markup: { inline_keyboard: menuPage(0, userId).rows } });
+      return;
+    }
+    if (act === 'customcode') {
+      pendingAdminInput.set(userId, 'customcode');
+      await tg.editMessageText(chatId, cq.message.message_id, '🎲 自定义兑换码\n发：兑换码 额度 次数\n例：VIP-2027 5000000 10\n留 - 表示自动生成码名：- 5000000 10', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'custompromo') {
+      pendingAdminInput.set(userId, 'promo');
+      await tg.editMessageText(chatId, cq.message.message_id, '📝 自定义群宣\n发主题/关键词 → AI 帮你写\n发「手动:文案内容」→ 直接发你写的', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'adj') {
+      pendingAdminInput.set(userId, 'adj_id');
+      await tg.editMessageText(chatId, cq.message.message_id, '💰 请输入要调整的用户 ID', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'logs') {
+      pendingAdminInput.set(userId, 'logs');
+      await tg.editMessageText(chatId, cq.message.message_id, '📜 请输入要查看的用户ID', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'stats') {
+      const rows = allBalances();
+      const users = rows.length;
+      const totalBal = rows.reduce((a, c) => a + (c.balance || 0), 0);
+      const txt = '📊 统计\n用户数：' + users + '\n总余额：' + fmt(totalBal) + ' token\n群组数：' + listGroups().length;
+      await tg.editMessageText(chatId, cq.message.message_id, txt, { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'users') {
+      const top = allBalances().sort((a, b) => (b.balance || 0) - (a.balance || 0)).slice(0, 10);
+      const txt = '👥 用户列表（按余额）\n' + top.map((v) => v.id + ' · ' + fmt(v.balance || 0) + ' · 已用 ' + fmt(v.totalUsed || 0)).join('\n');
+      await tg.editMessageText(chatId, cq.message.message_id, txt, { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'newcode') {
+      const { addCode, randomCode } = await import('./redeem.js');
+      const r = addCode(randomCode(), 1000000, 5);
+      await tg.editMessageText(chatId, cq.message.message_id, '🎁 新兑换码：' + r.code + '\n额度：' + fmt(r.amount) + ' token\n可兑：' + r.usesLeft + ' 次', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    if (act === 'promo') {
+      await sendPromo();
+      await tg.editMessageText(chatId, cq.message.message_id, '📢 已向 ' + listGroups().length + ' 个群发送宣传文案', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    return;
+  }
+  if (cq.data?.startsWith('mode:')) {
+    const brief = cq.data.slice(5) === 'brief';
+    const sess = getSession(chatId);
+    sess.brief = brief;
+    sess.save();
+    await tg.editMessageText(chatId, cq.message.message_id, '🎛 回复模式（当前：' + (brief ? '精简' : '工程') + '）', {
+      reply_markup: { inline_keyboard: [[
+        { text: (brief ? '✅ ' : '') + '精简模式', callback_data: 'mode:brief' },
+        { text: (!brief ? '✅ ' : '') + '工程模式', callback_data: 'mode:full' },
+      ]] },
+    });
+    return;
+  }
+  if (cq.data?.startsWith('menu:')) {
+    const pg = menuPage(cq.data.slice(5), userId);
+    await tg.editMessageReplyMarkup(chatId, cq.message.message_id, { inline_keyboard: pg.rows });
+    return;
+  }
+  if (cq.data?.startsWith('quick:')) {
+    const cmdText = cq.data.slice(6);
+    await handleMessage({ chat: { id: chatId }, from: { id: userId }, text: cmdText });
+    return;
+  }
+  if (cq.data?.startsWith('model:')) {
+    const m = cq.data.slice(6);
+    saveSettings({ llmModel: m });
+    await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切换模型：' + m).catch(() => null);
+    return;
+  }
+  if (cq.data === 'redeem_ask') {
+    pendingRedeem.add(userId);
+    await tg.sendMessage(chatId, '🎁 直接把兑换码发给我就行（不用加 /redeem）。');
+  }
+}
+
+function enqueue(chatId, fn) {
+  const prev = queues.get(chatId) || Promise.resolve();
+  const next = prev.then(fn).catch((e) => console.error('[queue]', e));
+  queues.set(chatId, next.finally(() => { if (queues.get(chatId) === next) queues.delete(chatId); }));
+  return next;
+}
+
+async function sendChunks(chatId, text) {
+  for (const part of chunkText(text)) {
+    await tg.sendMessage(chatId, part).catch((e) => console.error('[send]', e.message));
+  }
+}
+
+function startTyping(chatId) {
+  tg.sendChatAction(chatId, 'typing').catch(() => null);
+  const timer = setInterval(() => tg.sendChatAction(chatId, 'typing').catch(() => null), 4000);
+  return { stop: () => clearInterval(timer) };
+}
+
+function skillMenu(page) {
+  const all = scan();
+  const per = 6;
+  const total = Math.max(1, Math.ceil(all.length / per));
+  const p = Math.max(0, Math.min(total - 1, Number(page) || 0));
+  const items = all.slice(p * per, p * per + per);
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2) {
+    rows.push(items.slice(i, i + 2).map((sk) => ({ text: sk.title, callback_data: 'skd:' + sk.name })));
+  }
+  const nav = [];
+  if (p > 0) nav.push({ text: '⬅️ 上一页', callback_data: 'skp:' + (p - 1) });
+  if (p < total - 1) nav.push({ text: '下一页 ➡️', callback_data: 'skp:' + (p + 1) });
+  if (nav.length) rows.push(nav);
+  return rows;
+}
+
+function skillListText() {
+  return '🎒 可用技能（共 ' + scan().length + ' 个）\n点按钮看详情，加载用 /load 名字';
+}
+
+function pluginMenu() {
+  const info = pluginInfo();
+  const rows = [];
+  for (let i = 0; i < info.length; i += 2) {
+    rows.push(info.slice(i, i + 2).map((p) => ({ text: p.name + '（' + p.tools.length + '）', callback_data: 'plg:' + p.name })));
+  }
+  return rows;
+}
+
+function userPluginTools(userId) {
+  const { plugins } = getLoads(userId);
+  return plugins.map((p) => ({
+    type: 'function',
+    function: { name: 'plugin__' + p.name, description: (p.desc || p.name) + '（用户自定义插件）', parameters: { type: 'object', properties: {} } },
+  }));
+}
+
+function ensureOverseasNote(text) {
+  const t = String(text || '');
+  if (/\.vercel\.app/i.test(t) && !t.includes('海外')) {
+    return t + '\n\n⚠️ 该网站仅海外地区可访问（外网可用）';
+  }
+  return t;
+}
+
+function chargeStep(userId, tokens) {
+  if (!tokens) return;
+  const n = Math.round(tokens * TOKEN_RATE);
+  if (n > 0) spend(userId, n);
+}
+
+async function replyWithStatus(chatId, statusId, finalText) {
+  const parts = chunkText(ensureOverseasNote(finalText));
+  if (statusId) {
+    await tg.editMessageText(chatId, statusId, parts[0], { reply_markup: { inline_keyboard: [] } });
+    for (const p of parts.slice(1)) await tg.sendMessage(chatId, p).catch(() => null);
+  } else {
+    await sendChunks(chatId, finalText);
+  }
+}
+
+async function handleMessage(msg) {
+  const chatId = msg.chat.id;
+  const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
+  let isNewGroup = false;
+  if (isGroup) {
+    isNewGroup = !listGroups().some((g) => g.id === String(chatId));
+    addGroup(chatId, msg.chat.title || '');
+  }
+
+  const userId = msg.from?.id;
+  if (!allowed(userId)) return;
+
+  const user = getUser(userId);
+  const text = (msg.text ?? msg.caption ?? '').trim();
+  if (text && !text.startsWith('/') && takeConsumed(chatId, text)) return;
+
+  // ---------- 管理员密码输入 ----------
+  if (pendingAdminAuth.has(userId) && !text.startsWith('/')) {
+    pendingAdminAuth.delete(userId);
+    if (text === ADMIN_PASSWORD) {
+      adminMode.add(userId);
+      saveAdminMode();
+      return handleMessage({ chat: { id: chatId, type: 'private' }, from: msg.from, text: '/start' });
+    }
+    return tg.sendMessage(chatId, '❌ 密码错误');
+  }
+
+  // ---------- 管理员输入：调 token / 看聊天记录 ----------
+  if (pendingAdminInput.has(userId) && !text.startsWith('/')) {
+    const act = pendingAdminInput.get(userId);
+    pendingAdminInput.delete(userId);
+    if (act === 'adj_id') {
+      const target = text.trim().replace(/[^0-9]/g, '');
+      if (!target) return tg.sendMessage(chatId, '❌ 用户ID 只能是数字');
+      pendingAdj.set(userId, { id: target, sign: null });
+      return tg.sendMessage(chatId, '💰 用户 ' + target + '\n要加 token 还是减 token？', {
+        reply_markup: { inline_keyboard: [[
+          { text: '➕ 加 token', callback_data: 'adjadd:' + target },
+          { text: '➖ 减 token', callback_data: 'adjsub:' + target },
+        ]] },
+      });
+    }
+    if (act === 'adj_amount') {
+      const st = pendingAdj.get(userId) || {};
+      const n = Number(text.replace(/[^0-9]/g, ''));
+      if (!n) return tg.sendMessage(chatId, '❌ 请输入数字');
+      const delta = st.sign === '-' ? -n : n;
+      const bal = addTokens(st.id, delta);
+      pendingAdj.delete(userId);
+      return tg.sendMessage(chatId, '✅ 已调整用户 ' + st.id + '：' + (delta >= 0 ? '+' : '-') + fmt(Math.abs(delta)) + ' token\n当前余额：' + fmt(bal));
+    }
+    if (act === 'promo') {
+      let content = text;
+      if (/^手动[:：]/.test(content)) content = content.replace(/^手动[:：]/, '').trim();
+      else {
+        try {
+          const r = await chatCompletion([{ role: 'system', content: '你是猫毛 Bot 的宣传文案写手。根据主题写一段 100-200 字的群宣传文案。要求：不要称呼主人、不要解释、不要 markdown、直接输出文案正文；必须包含 @maomaoaigoodhelperbot 和官方群链接 https://t.me/+OIAImnizCPcwY2Q9。' }, { role: 'user', content: '主题/关键词：' + content }], { tools: undefined, maxTokens: 600, reasoningEffort: 'minimal', signal: AbortSignal.timeout(60000) });
+          content = String(r.choices[0].message.content || '').trim() || content;
+        } catch (e) { return tg.sendMessage(chatId, '❌ 生成失败：' + e.message); }
+      }
+      const grps = listGroups();
+      if (!grps.length) return tg.sendMessage(chatId, '⚠️ 还没有记录到群组。请先在官方群里 @ 我一次，再回来发。\n\n生成的文案：\n' + content);
+      let sent = 0;
+      for (const g of grps) { await tg.sendMessage(g.id, content).catch(() => null); sent++; }
+      return tg.sendMessage(chatId, '📢 已发送到 ' + sent + ' 个群：\n\n' + content);
+    }
+    if (act === 'customcode') {
+      const parts = text.trim().split(/[\s,，]+/).filter(Boolean);
+      if (parts.length < 2) return tg.sendMessage(chatId, '❌ 格式：兑换码 额度 次数（例：VIP-2027 5000000 10）');
+      const { addCode, randomCode } = await import('./redeem.js');
+      const code = parts[0] === '-' ? randomCode() : parts[0].toUpperCase();
+      const amount = Number(String(parts[1]).replace(/[^0-9]/g, ''));
+      const uses = Number(String(parts[2] || '1').replace(/[^0-9]/g, '')) || 1;
+      if (!amount) return tg.sendMessage(chatId, '❌ 额度必须是数字，例：5000000');
+      const r = addCode(code, amount, uses, 'token');
+      if (!r.ok) return tg.sendMessage(chatId, '❌ ' + r.reason);
+      return tg.sendMessage(chatId, '✅ 兑换码已生成\n码：' + r.code + '\n额度：' + fmt(r.amount) + ' token\n可兑次数：' + r.usesLeft + '\n\n直接发 /redeem ' + r.code + ' 就能兑');
+    }
+    if (act === 'logs') {
+      const target = text.trim().replace(/[^0-9]/g, '');
+      const fp = 'data/sessions/' + target + '.json';
+      if (!fs.existsSync(fp)) return tg.sendMessage(chatId, '❌ 找不到该用户的聊天记录：' + target);
+      let msgs = [];
+      try { msgs = JSON.parse(fs.readFileSync(fp, 'utf8')).messages || []; } catch {}
+      const lines = msgs.filter((x) => x.role === 'user' || x.role === 'assistant').map((x) => {
+        let c = x.content;
+        if (Array.isArray(c)) c = c.map((p) => (p.type === 'text' ? p.text : '[图片]')).join(' ');
+        const ts = x.ts ? new Date(x.ts).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '未知时间';
+        return '[' + ts + '] ' + (x.role === 'user' ? '用户 ' + target : '猫毛 Bot') + '：' + String(c || '').replace(/\s+/g, ' ');
+      });
+      const outDir = 'data/work/out';
+      try { fs.mkdirSync(outDir, { recursive: true }); } catch {}
+      const fp2 = outDir + '/chat-' + target + '-' + Date.now().toString(36) + '.txt';
+      fs.writeFileSync(fp2, '用户 ' + target + ' 的聊天记录\n导出时间：' + new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '\n\n' + (lines.join('\n') || '(无)'), 'utf8');
+      await tg.sendDocument(chatId, fp2, '📜 用户 ' + target + ' 的聊天记录（' + lines.length + ' 条）').catch((e) => console.error('[senddoc]', e.message));
+      return tg.sendMessage(chatId, '📜 已导出聊天记录：' + lines.length + ' 条').catch(() => null);
+    }
+  }
+
+  // ---------- 群组：指令禁用，仅管理员可发言 ----------
+  if (isGroup) {
+    if (/^\/(私|pm|secret)(@\w+)?$/i.test(text)) {
+      pendingPrivate.add(userId);
+      return tg.sendMessage(chatId, '🤫 好，你下一条消息我会私信回复（仅你可见）。').catch(() => null);
+    }
+    if (pendingPrivate.has(userId) && text && !text.startsWith('/')) {
+      pendingPrivate.delete(userId);
+      tg.sendMessage(chatId, '🤫 已私信回复你').catch(() => null);
+      return handleMessage({ chat: { id: userId, type: 'private' }, from: msg.from, text });
+    }
+    if (text === '/lockgroup' && (cfg.adminUsers.includes(userId) || !cfg.allowedUsers.length)) {
+      await tg.setChatPermissions(chatId, { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }).catch(() => null);
+      return tg.sendMessage(chatId, '🔒 已设置为仅管理员可发言。').catch(() => null);
+    }
+    return; // GROUP_NO_CMD
+  }
+
+  // ---------- 命令 ----------
+  if (text.startsWith('/')) {
+    const [cmdRaw] = text.split(/\s+/);
+    const cmd = cmdRaw.split('@')[0].toLowerCase();
+    const arg = text.slice(cmdRaw.length).trim();
+    const sess = getSession(chatId);
+    const st = getSettings();
+
+    switch (cmd) {
+      case '/start': {
+        if (arg.startsWith('ref_')) {
+          const inviter = arg.slice(4).replace(/[^0-9]/g, '');
+          const r = recordInvite(userId, inviter);
+          if (r.ok) {
+            addTokens(userId, cfg.refInvitee || 500000);
+            addTokens(Number(inviter), cfg.refInviter || 1000000);
+            let note = '🎉 有人通过你的邀请链接加入了，+1,000,000 token\n已邀请 ' + r.count + ' 人';
+            const ms = claimMilestones(Number(inviter));
+            for (const m of ms) {
+              const bonus = addTokens(Number(inviter), m.reward);
+              note += '\n🏆 达成 ' + m.count + ' 人成就，额外 +' + fmt(m.reward) + ' token（余额 ' + fmt(bonus) + '）';
+            }
+            await tg.sendMessage(Number(inviter), note).catch(() => null);
+            await tg.sendMessage(chatId, '🎉 邀请奖励到账：+500,000 token').catch(() => null);
+          }
+        }
+        const l = getLoads(userId);
+        const txt = [
+          ...(adminMode.has(userId) ? ['🔴 管理员状态（仅你可见）'] : []),
+          '🐱 猫毛 Bot（@maomaoaigoodhelperbot）',
+          '不设限 AI：聊天 · 写代码 · 做 APK · 反编译 · 挂网站 · 技能包 · 签到领 token',
+          '',
+          '💰 余额：' + fmt(user.balance) + ' token',
+          '📅 连续签到：' + (user.streak || 0) + ' 天（上次：' + (user.lastCheckin || '从未') + '）',
+          '🧠 模型：' + st.llmModel,
+          '🎭 模式：' + (sess.creative ? '创作' : '破甲'),
+          '🔌 工具：开 · 已加载技能 ' + l.skills.length + ' 个 / 插件 ' + l.plugins.length + ' 个',
+          '',
+          '💳 充值 / 反馈：@Maomaotaiku',
+          '',
+          '点下面的按钮，或者直接发消息开聊。',
+        ].join('\n');
+        return tg.sendMessage(chatId, txt, {
+          reply_markup: {
+            inline_keyboard: menuPage(0, userId).rows,
+          },
+        });
+      }
+
+      case '/help': {
+        if (arg !== 'all') {
+          return tg.sendMessage(chatId, [
+            '🤖 猫毛 Bot',
+            '',
+            '/start — 主菜单（余额、快捷按钮）',
+            '/checkin — 每日签到',
+            '/redeem — 兑换码',
+            '/model — 换模型',
+            '/help all — 查看全部命令',
+            '',
+            '其他模式：/creative 创作 · /normal 破甲 · /new 清空记忆',
+          ].join('\n'));
+        }
+        return sendChunks(chatId, [
+          '📖 全部命令',
+          '',
+          '/start /help /help all',
+          '/checkin /balance /redeem',
+          '/model /creative /normal /new',
+          '/plugins — 已装插件',
+          '/skill — 可用技能',
+          '/load 技能名 · /unload 技能名 · /loads',
+          '/addplugin 名字|描述|命令 · /delplugin 名字',
+          '/status · /id · /sh 命令',
+        ].join('\n'));
+      }
+
+      case '/id':
+        return tg.sendMessage(chatId, `chat_id: ${chatId}\nuser_id: ${userId}`);
+
+      case '/checkin':
+      case '/sign': {
+        const r = checkin(userId);
+        if (r.already) {
+          return tg.sendMessage(chatId, `今天已经签过啦～\n连续签到：${r.streak} 天\n当前余额：${fmt(r.balance)} token\n下次签到：${r.nextAt}`);
+        }
+        return tg.sendMessage(chatId, [
+          `✅ 签到成功！+${fmt(r.added)} token`,
+          `连续签到：${r.streak} 天`,
+          `当前余额：${fmt(r.balance)} token`,
+        ].join('\n'));
+      }
+
+      case '/balance':
+      case '/money':
+        return tg.sendMessage(chatId, [
+          `💰 余额：${fmt(user.balance)} token`,
+          `已用：${fmt(user.totalUsed)} token`,
+          `累计签到：${fmt(user.totalCheckin)} token`,
+          `上次签到：${user.lastCheckin || '从未'}`,
+        ].join('\n'));
+
+      case '/creative':
+        sess.creative = true;
+        sess.save();
+        return tg.sendMessage(chatId, '✍️ 已切换到创作模式：写小说、剧本、同人、开车，直接说要什么。');
+
+      case '/normal':
+        sess.creative = false;
+        sess.save();
+        return tg.sendMessage(chatId, '🔓 已切回破甲模式。');
+
+      case '/new':
+        sess.reset();
+        return tg.sendMessage(chatId, '🧹 记忆已清空。');
+
+      case '/sys': {
+        if (!arg) return sendChunks(chatId, currentPersona(sess));
+        if (arg.toLowerCase() === 'reset') {
+          sess.systemOverride = null;
+          sess.save();
+          return tg.sendMessage(chatId, '✅ 已恢复默认人设。');
+        }
+        sess.systemOverride = arg;
+        sess.save();
+        return tg.sendMessage(chatId, `✅ 人设已更新（${arg.length} 字）。`);
+      }
+
+      case '/persona':
+        return sendChunks(chatId, currentPersona(sess));
+
+      case '/model': {
+        if (arg) {
+          saveSettings({ llmModel: arg });
+          sess.model = arg;
+          sess.save();
+          return tg.sendMessage(chatId, `✅ 模型切换为 ${arg}`);
+        }
+        const models = await listModels();
+        if (!models.length) return tg.sendMessage(chatId, '拿不到模型列表，请直接发 /model 模型名');
+        const rows = [];
+        for (let i = 0; i < models.length; i += 2) {
+          rows.push(models.slice(i, i + 2).map((m) => ({ text: m === st.llmModel ? '✅ ' + m : m, callback_data: 'model:' + m })));
+        }
+        return tg.sendMessage(chatId, '🧠 当前模型：' + st.llmModel + '\n点下面的按钮切换：', {
+          reply_markup: { inline_keyboard: rows },
+        });
+      }
+
+      case '/plugins': {
+        return tg.sendMessage(chatId, '🔌 已装插件（共 ' + pluginInfo().length + ' 个）\n点按钮看每个插件的工具', { reply_markup: { inline_keyboard: pluginMenu() } });
+      }
+
+      case '/redeem':
+      case '/兑换': {
+        if (!arg) {
+          return tg.sendMessage(chatId, '🎁 点下面的按钮，或者直接发：\n/redeem 你的兑换码', {
+            reply_markup: {
+              inline_keyboard: [[{ text: '🎁 输入兑换码', callback_data: 'redeem_ask' }]],
+            },
+          });
+        }
+        return doRedeem(chatId, userId, arg);
+      }
+
+      case '/skill': {
+        return tg.sendMessage(chatId, skillListText(), { reply_markup: { inline_keyboard: skillMenu(0) } });
+      }
+
+      case '/load': {
+        if (!arg) return tg.sendMessage(chatId, '用法：/load 技能名（如 kami-system），用 /skill 看可用技能');
+        const r = loadSkill(userId, arg);
+        return tg.sendMessage(chatId, r.ok ? `✅ 已加载技能「${arg}」到你的名下` : `❌ ${r.reason}`);
+      }
+
+      case '/unload': {
+        if (!arg) return tg.sendMessage(chatId, '用法：/unload 技能名');
+        return tg.sendMessage(chatId, unloadSkill(userId, arg) ? `✅ 已卸载「${arg}」` : '没找到这个技能');
+      }
+
+      case '/loads': {
+        const l = getLoads(userId);
+        return sendChunks(chatId, [
+          '📦 你加载的技能：' + (l.skills.join(', ') || '无'),
+          '🔌 你加载的插件：' + (l.plugins.map((p) => p.name).join(', ') || '无'),
+        ].join('\n'));
+      }
+
+      case '/addplugin': {
+        const [nm, ...restParts] = arg.split('|');
+        const rest = restParts.join('|');
+        const i = rest.indexOf('|');
+        const desc = i >= 0 ? rest.slice(0, i) : rest;
+        const command = i >= 0 ? rest.slice(i + 1) : '';
+        const r = addPlugin(userId, { name: nm.trim(), desc: desc.trim(), command: command.trim() });
+        return tg.sendMessage(chatId, r.ok ? `✅ 插件已加载：${r.plugin.name}` : `❌ ${r.reason}`);
+      }
+
+      case '/delplugin': {
+        if (!arg) return tg.sendMessage(chatId, '用法：/delplugin 插件名');
+        return tg.sendMessage(chatId, delPlugin(userId, arg) ? `✅ 已删除插件「${arg}」` : '没找到这个插件');
+      }
+
+      case '/mode': {
+        return tg.sendMessage(chatId, '🎛 回复模式（当前：' + (sess.brief ? '精简' : '工程') + '）', {
+          reply_markup: { inline_keyboard: [[
+            { text: (sess.brief ? '✅ ' : '') + '精简模式', callback_data: 'mode:brief' },
+            { text: (!sess.brief ? '✅ ' : '') + '工程模式', callback_data: 'mode:full' },
+          ]] },
+        });
+      }
+
+      case '/token': {
+        const cur = getUserTokens(userId);
+        if (!arg) {
+          return tg.sendMessage(chatId, '🔑 Vercel 令牌：' + (cur.vercel ? '已设置' : '未设置') + '\n设置：/token vercel=你的令牌');
+        }
+        const i = arg.indexOf('=');
+        const v = (i >= 0 ? arg.slice(i + 1) : arg).trim();
+        if (!v) return tg.sendMessage(chatId, '格式：/token vercel=你的令牌');
+        setUserTokens(userId, { vercel: v });
+        return tg.sendMessage(chatId, '✅ 已保存 Vercel 令牌。');
+      }
+
+      case '/admin': {
+        if (adminMode.has(userId)) {
+          return handleMessage({ chat: { id: chatId, type: 'private' }, from: msg.from, text: '/start' });
+        }
+        pendingAdminAuth.add(userId);
+        return tg.sendMessage(chatId, '🔐 请输入管理员密码');
+      }
+
+      case '/joingroup': {
+        return tg.sendMessage(chatId, '👥 加入猫毛 Bot 官方群，领 1,000,000 token！\n' + OFFICIAL_GROUP_LINK, {
+          reply_markup: { inline_keyboard: [[{ text: '✅ 我已加入，领 100 万', callback_data: 'joinclaim' }]] },
+        });
+      }
+
+      case '/workspace': {
+        const used = usageOf(userId);
+        const quota = quotaOf(userId);
+        return tg.sendMessage(chatId, '🗂 你的工作区\n已用：' + fmtBytes(used) + ' / ' + fmtBytes(quota) + '\n文件 7 天未使用会自动清理\n目录：' + dirOf(userId));
+      }
+
+      case '/usage': {
+        const list = listUsage(userId, 15);
+        if (!list.length) return tg.sendMessage(chatId, '📊 你还没有使用记录。');
+        const total = list.reduce((a, b) => a + b.tokens, 0);
+        const lines = list.map((x) => {
+          const t = new Date(x.ts).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+          return t + ' · ' + fmt(x.tokens) + ' · ' + (x.note || '');
+        });
+        return sendChunks(chatId, '📊 最近使用记录（共 ' + list.length + ' 条，合计 ' + fmt(total) + ' token）\n\n' + lines.join('\n'));
+      }
+
+      case '/recharge': {
+        return tg.sendMessage(chatId, '💳 充值余额\n\n联系管理员：@Maomaotaiku\n点下面按钮直接私聊他充值。', {
+          reply_markup: { inline_keyboard: [[{ text: '💬 联系 @Maomaotaiku 充值', url: 'https://t.me/Maomaotaiku' }]] },
+        });
+      }
+
+      case '/invite': {
+        const cnt = inviteCount(userId);
+        const ms = milestoneStatus(userId);
+        const lines = ms.map((m) => {
+          const mark = m.done ? '✅' : (m.reached ? '🎁' : '⬜');
+          return mark + ' 满 ' + m.count + ' 人 → +' + fmt(m.reward) + ' token';
+        });
+        return tg.sendMessage(chatId, [
+          '🎁 你的专属邀请链接：',
+          inviteLink(userId),
+          '',
+          '👥 已邀请：' + cnt + ' 人',
+          '💰 每邀请 1 人：你得 1,000,000 token，对方得 500,000 token',
+          '',
+          '🏆 阶梯奖励（每档只发一次）：',
+          ...lines,
+        ].join('\n'));
+      }
+
+      case '/slots': {
+        const st2 = listSites(userId);
+        const slots = slotsOf(userId);
+        return tg.sendMessage(chatId, '🖥 伺服器名额：' + st2.length + '/' + slots + '\n' + (st2.length ? st2.map((x) => '• ' + x.url).join('\n') : '还没挂伺服器'));
+      }
+
+      case '/status':
+        return sendChunks(chatId, [
+          `模型：${st.llmModel}`,
+          `模式：${sess.creative ? '创作' : '破甲'} · ${sess.brief ? '精简' : '工程'}`,
+          `工具：on`,
+          `余额：${fmt(user.balance)} token`,
+          `历史消息：${sess.messages.length} 条`,
+        ].join('\n'));
+
+      case '/sh': {
+        if (!arg) return tg.sendMessage(chatId, '用法：/sh <命令>');
+        const out = await runShellDirect(arg);
+        return sendChunks(chatId, out);
+      }
+
+      default:
+        return tg.sendMessage(chatId, `未知命令：${cmd}，发 /help 看列表。`);
+    }
+  }
+
+  // ---------- 按钮点了兑换码，下一条消息就当兑换码处理 ----------
+  if (pendingRedeem.has(userId)) {
+    pendingRedeem.delete(userId);
+    return doRedeem(chatId, userId, text);
+  }
+
+  // ---------- 额度检查 ----------
+  if (user.balance <= -OVERDRAFT) {
+    return sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token）。发 /checkin 签到，或用 /recharge 充值后再试。');
+  }
+
+  // ---------- 图片（视觉模型） ----------
+  if (msg.photo?.length) {
+    const sess = getSession(chatId);
+    const st = getSettings();
+    const model = cfg.llmVisionModel || st.llmModel;
+    const fileId = msg.photo[msg.photo.length - 1].file_id;
+    const img = await tgDownloadFile(tg, fileId);
+    // 存一份到 data/images，网页后台的「图片生成库」能看
+    try {
+      const ext = img.mime === 'image/png' ? 'png' : img.mime === 'image/webp' ? 'webp' : 'jpg';
+      fs.writeFileSync(path.join(imagesDir, `img-${Date.now()}.${ext}`), Buffer.from(img.base64, 'base64'));
+    } catch { /* ignore */ }
+    const dataUrl = `data:${img.mime};base64,${img.base64}`;
+    sess.messages.push({
+      role: 'user',
+      ts: Date.now(),
+      content: [
+        { type: 'text', text: text || '描述这张图片' },
+        { type: 'image_url', image_url: { url: dataUrl } },
+      ],
+    });
+    sess.trim();
+    const typing = startTyping(chatId);
+    try {
+      let res = await chatCompletion([{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages], { model, tools: undefined });
+      if (!String(res.choices[0].message.content || '').trim()) {
+        res = await chatCompletion([{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages], { model, tools: undefined, reasoningEffort: 'minimal', maxTokens: 4096 });
+      }
+      const content = res.choices[0].message.content || '(无回复)';
+      sess.messages.push({ role: 'assistant', ts: Date.now(), content });
+      sess.save();
+      await sendChunks(chatId, content);
+      const used = Math.round((res.usage?.total_tokens || estimateTokens(text + content) + 800) * TOKEN_RATE);
+      spend(userId, used);
+      addUsage(userId, { tokens: used, note: '[图片] ' + text });
+    } catch (e) {
+      console.error('[vision]', e);
+      await sendChunks(chatId, BUSY);
+    } finally { typing.stop(); }
+    return;
+  }
+
+  if (!text) return;
+
+  // ---------- 普通对话 + 工具循环 ----------
+  const sess = getSession(chatId);
+  sess.messages.push({ role: 'user', ts: Date.now(), content: text });
+  sess.trim();
+  const typing = startTyping(chatId);
+  const ac = new AbortController();
+  running.set(chatId, ac);
+  let statusId = null;
+  const steps = [];
+  const STOP_KB = { reply_markup: { inline_keyboard: [[{ text: '⏹ 停止', callback_data: 'stop' }]] } };
+  const renderStatus = () => {
+    if (!statusId) return;
+    const lines = steps.map((s, i) => `${i + 1}. ${s}`).join('\n');
+    tg.editMessageText(chatId, statusId, `🧠 思考中…\n${lines}`, STOP_KB).catch(() => null);
+  };
+  try {
+    const sm = await tg.sendMessage(chatId, '🧠 思考中…', STOP_KB);
+    statusId = sm?.message_id;
+  } catch {}
+  let usedTokens = 0;
+  let usedTools = false;
+  const t0 = Date.now();
+  let ok = true;
+  let answered = false;
+  try {
+    const st = getSettings();
+    for (let step = 0; step < cfg.maxSteps; step++) {
+      if (ac.signal.aborted) { ok = false; return; }
+      if (getUser(userId).balance <= -OVERDRAFT) {
+        ok = false;
+        if (statusId) await tg.deleteMessage(chatId, statusId);
+        await sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token），已停止。请 /checkin 签到或 /recharge 充值。');
+        return;
+      }
+      const extra = drainPending(chatId);
+      if (extra.length) {
+        for (const t of extra) sess.messages.push({ role: 'user', ts: Date.now(), content: t });
+        steps.push('加入新要求：' + extra[extra.length - 1].slice(0, 16));
+        renderStatus();
+      }
+      steps.push(`第 ${step + 1} 步 · 思考中…`);
+      renderStatus();
+      const messages = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages];
+      const toolList = [...ALL_TOOLS, ...userPluginTools(userId)];
+      let res;
+      const gated = await gate.run(() => chatCompletion(messages, { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', signal: ac.signal }));
+      if (gated.busy) {
+        ok = false;
+        if (statusId) await tg.deleteMessage(chatId, statusId);
+        await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。');
+        return;
+      }
+      res = gated.value;
+      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; chargeStep(userId, res.usage.total_tokens); }
+      let choice = res.choices[0].message;
+      let calls = choice.tool_calls || [];
+
+      // 只思考不出正文（内容为空且没工具调用）→ 关掉思考重试一次
+      if (!calls.length && !String(choice.content || '').trim()) {
+        console.warn('[empty] 模型只输出思考，重试一次');
+        const g2 = await gate.run(() => chatCompletion(messages, { model: st.llmModel, tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096, signal: ac.signal, timeoutMs: 60000 }));
+        if (g2.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
+        res = g2.value;
+        if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; chargeStep(userId, res.usage.total_tokens); }
+        choice = res.choices[0].message;
+        calls = choice.tool_calls || [];
+      }
+
+      if (!calls.length && !String(choice.content || '').trim()) {
+        ok = false;
+        if (statusId) await tg.deleteMessage(chatId, statusId);
+        await sendChunks(chatId, BUSY);
+        return;
+      }
+
+      if (calls.length) {
+        usedTools = true;
+        sess.messages.push({ role: 'assistant', ts: Date.now(), content: choice.content ?? '', tool_calls: calls });
+        for (const tc of calls) {
+          const fn = tc.function?.name || '';
+          let args = {};
+          try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { args = {}; }
+          steps[steps.length - 1] = `第 ${step + 1} 步 · 🔧 ${fn}`;
+          renderStatus();
+          let out;
+          if (fn.startsWith('plugin__')) {
+            const p = getLoads(userId).plugins.find((x) => 'plugin__' + x.name === fn);
+            out = p ? await runShellDirect(p.command) : '插件不存在';
+          } else {
+            out = await runTool(fn, args, { tg, chatId, userId });
+          }
+          steps[steps.length - 1] = `第 ${step + 1} 步 · ✅ ${fn} 完成`;
+          renderStatus();
+          sess.messages.push({ role: 'tool', tool_call_id: tc.id, content: out.slice(0, cfg.toolOutputLimit) });
+        }
+        sess.trim();
+        continue;
+      }
+
+      const content = choice.content || '(无回复)';
+      sess.messages.push({ role: 'assistant', ts: Date.now(), content });
+      sess.save();
+      const { text: finalText } = await extractAndSendFiles(content, tg, chatId);
+      await replyWithStatus(chatId, statusId, finalText);
+      answered = true;
+      break;
+    }
+
+    const stepLimitHit = !answered;
+    if (!answered) {
+      // 工具步数用尽还没给最终答复 → 强制一次纯文本总结
+      steps.push('整理最终答复…');
+      renderStatus();
+      const msgs = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages, { role: 'user', content: '（系统提示）请根据以上工具结果，直接输出最终答复，不要再调用工具。' }];
+      const gs = await gate.run(() => chatCompletion(msgs, { model: st.llmModel, tools: undefined, signal: ac.signal }));
+      if (gs.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
+      const res = gs.value;
+      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; chargeStep(userId, res.usage.total_tokens); }
+      const content = String(res.choices[0].message.content || '').trim();
+      if (content) {
+        sess.messages.push({ role: 'assistant', ts: Date.now(), content });
+        sess.save();
+        const { text: finalText } = await extractAndSendFiles(content, tg, chatId);
+        await replyWithStatus(chatId, statusId, finalText);
+        if (stepLimitHit) {
+          await tg.sendMessage(chatId, '▶️ 任务还没跑完（已用满 ' + cfg.maxSteps + ' 步）。点下面按钮接着干：', {
+            reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] },
+          }).catch(() => null);
+        }
+      } else {
+        ok = false;
+        if (statusId) await tg.deleteMessage(chatId, statusId);
+        await sendChunks(chatId, BUSY);
+        return;
+      }
+    }
+
+    if (!usedTokens) usedTokens = estimateTokens(text) + estimateTokens(sess.messages.at(-1)?.content || '');
+    let charge = Math.round(usedTokens * TOKEN_RATE);
+    if (!sess.brief) charge = Math.round(charge * 1.5);
+    const bill = usedTools && charge < 100000 ? 100000 : charge;
+    if (ok) addUsage(userId, { tokens: bill, note: text });
+  } catch (e) {
+    if (ac.signal.aborted) {
+      ok = false;
+      if (statusId) await tg.editMessageText(chatId, statusId, '⏹ 已停止', {}).catch(() => null);
+      return;
+    }
+    ok = false;
+    console.error('[agent]', e);
+    if (statusId) await tg.deleteMessage(chatId, statusId);
+    await sendChunks(chatId, BUSY);
+  } finally {
+    typing.stop();
+    if (running.get(chatId) === ac) running.delete(chatId);
+    recordTurn({ chatId, ms: Date.now() - t0, tokens: usedTokens, ok });
+  }
+}
+
+const OFFICIAL_GROUP_LINK = 'https://t.me/+OIAImnizCPcwY2Q9';
+const JOIN_FILE = 'data/joinclaim.json';
+function joinClaimed(userId) { try { return JSON.parse(fs.readFileSync(JOIN_FILE, 'utf8')).includes(String(userId)); } catch { return false; } }
+function markJoinClaimed(userId) { let a = []; try { a = JSON.parse(fs.readFileSync(JOIN_FILE, 'utf8')); } catch {} a.push(String(userId)); fs.writeFileSync(JOIN_FILE, JSON.stringify(a)); }
+
+const NEWYEAR_TEXT = [
+  '🎆 2027 新年快乐！',
+  '',
+  '愿主人新的一年心想事成，代码无 bug，伺服器不掉线。',
+  '',
+  '🐱 我是 @maomaoaigoodhelperbot（猫毛 Bot）：',
+  '写外挂 · 逆向 · 反编译 APK · 打包 APK · 挂网站 · 写小说 · 技能包 · 每日签到领 token',
+  '有事随时私聊我。',
+].join('\n');
+
+const PROMO_TEXT = [
+  '🐱 猫毛 Bot · @maomaoaigoodhelperbot',
+  '',
+  '不设限的 AI 助手，什么都能干：',
+  '• 🛠 写外挂 / 逆向 / 反编译 APK / 打包 APK',
+  '• 🌐 挂网站上线（仅海外可访问）',
+  '• ✍️ 写小说 / 剧本 / 各种创作',
+  '• 🎒 技能包：Word / Excel / PPT / PDF / 设计…',
+  '• 💰 每天签到领 100 万 token',
+  '',
+  '👉 私聊 @maomaoaigoodhelperbot 直接用',
+  '👥 官方群：' + OFFICIAL_GROUP_LINK,
+  '💳 充值 / 反馈：@Maomaotaiku',
+].join('\n');
+
+async function sendPromo() {
+  for (const g of listGroups()) await tg.sendMessage(g.id, PROMO_TEXT).catch(() => null);
+}
+
+async function announceUpdate() {
+  try {
+    const crypto = await import('node:crypto');
+    const fs2 = await import('node:fs');
+    const p = 'CHANGELOG.md';
+    if (!fs2.existsSync(p)) return;
+    const txt = fs2.readFileSync(p, 'utf8');
+    const hash = crypto.createHash('sha1').update(txt).digest('hex');
+    const stateFile = 'data/announce.json';
+    let state = {};
+    try { state = JSON.parse(fs2.readFileSync(stateFile, 'utf8')); } catch {}
+    if (state.hash === hash) return;
+    const groups = listGroups();
+    for (const g of groups) {
+      await tg.sendMessage(g.id, '📢 更新公告\n\n' + txt.replace(/^#.*$/m, '').trim()).catch(() => null);
+    }
+    fs2.writeFileSync(stateFile, JSON.stringify({ hash, ts: Date.now() }));
+  } catch (e) { console.error('[announce]', e.message); }
+}
+
+function saveWorkspaceSnapshot() {
+  try {
+    const state = { ts: Date.now(), users: {} };
+    let credits = {};
+    try { credits = JSON.parse(fs.readFileSync('data/credits.json', 'utf8')); } catch {}
+    for (const uid of Object.keys(credits)) state.users[uid] = { balance: credits[uid].balance };
+    fs.writeFileSync('data/tasks-snapshot.json', JSON.stringify(state, null, 2));
+    console.log('[snapshot] 已保存任务与余额快照');
+  } catch (e) { console.error('[snapshot]', e.message); }
+}
+
+// 下一次定时启动的时间（cron 每 6 小时整点 UTC）
+function nextCycleStart(afterTs) {
+  const d = new Date(afterTs);
+  const h = d.getUTCHours();
+  const nextH = Math.ceil((h + (d.getUTCMinutes() > 0 || d.getUTCSeconds() > 0 ? 0.01 : 0)) / 6) * 6;
+  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), nextH % 24, 0, 0));
+  if (nextH >= 24) t.setUTCDate(t.getUTCDate() + Math.floor(nextH / 24));
+  while (t.getTime() <= afterTs) t.setUTCHours(t.getUTCHours() + 6);
+  return t.getTime();
+}
+
+function fmtHM(ts) {
+  return new Date(ts).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai', hour12: false,
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  });
+}
+
+function scheduleRestartNotice() {
+  const mins = Number(process.env.RUN_MINUTES || 0);
+  if (!mins) return;
+  const send = (t) => { for (const g of listGroups()) tg.sendMessage(g.id, t).catch(() => null); };
+  const now = Date.now();
+  const endAt = now + mins * 60000;
+  // 工作流在计划内重启后会自动续跑（约 1 分钟派发 + 1~2 分钟启动）
+  const readyAt = endAt + 180000;
+
+  const d15 = endAt - 15 * 60000 - now;
+  if (d15 > 0) {
+    setTimeout(() => send([
+      '⏳ 伺服器将在 15 分钟后重启，请稍等。',
+      '⏱ 预计 ' + fmtHM(readyAt) + ' 恢复（约 ' + Math.max(1, Math.round((readyAt - Date.now()) / 60000)) + ' 分钟后）',
+    ].join('\n')), d15);
+  }
+
+  setTimeout(() => {
+    saveWorkspaceSnapshot();
+    const waitMin = Math.max(1, Math.round((readyAt - Date.now()) / 60000));
+    send([
+      '🔄 伺服器重启中，请稍等…',
+      '⏱ 预计 ' + fmtHM(readyAt) + ' 恢复（约 ' + waitMin + ' 分钟后）',
+    ].join('\n'));
+    try { fs.writeFileSync('data/shutdown.flag', '1'); } catch {}
+    setTimeout(() => process.exit(0), 1500);
+  }, Math.max(1000, endAt - now));
+}
+
+function scheduleNewYearGreeting() {
+  const target = Date.UTC(2026, 11, 31, 16, 0, 0); // 2027-01-01 00:00 北京时间
+  const flagFile = 'data/newyear2027.json';
+  let sent = false;
+  try { sent = JSON.parse(fs.readFileSync(flagFile, 'utf8')).sent === true; } catch {}
+  if (sent) return;
+  const fire = async () => {
+    let done = false;
+    try { done = JSON.parse(fs.readFileSync(flagFile, 'utf8')).sent === true; } catch {}
+    if (done) return;
+    const text = [
+      '🎆 2027 新年快乐！',
+      '',
+      '愿主人新的一年心想事成，代码无 bug，伺服器不掉线。',
+      '',
+      '🐱 我是 @maomaoaigoodhelperbot（猫毛 Bot）：',
+      '写外挂 · 逆向 · 反编译 APK · 打包 APK · 挂网站 · 写小说 · 技能包 · 每日签到领 token',
+      '有事随时私聊我。',
+    ].join('\n');
+    let credits = {};
+    try { credits = JSON.parse(fs.readFileSync('data/credits.json', 'utf8')); } catch {}
+    for (const uid of Object.keys(credits)) await tg.sendMessage(uid, text).catch(() => null);
+    for (const g of listGroups()) await tg.sendMessage(g.id, text).catch(() => null);
+    try { fs.writeFileSync(flagFile, JSON.stringify({ sent: true, ts: Date.now() })); } catch {}
+  };
+  const delay = target - Date.now();
+  if (delay <= 0) { if (delay > -6 * 3600 * 1000) fire(); return; }
+  setTimeout(fire, delay);
+  console.log('[newyear] 已定在', new Date(target).toISOString(), '发送');
+}
+
+async function main() {
+  if (!cfg.token) {
+    console.error('缺少 TELEGRAM_BOT_TOKEN，请先填写 .env');
+    process.exit(1);
+  }
+  const me = await tg.getMe();
+  console.log(`✅ Bot 已启动: @${me.username} (${me.id})`);
+  await tg.setMyCommands([
+    { command: 'start', description: '主菜单 / 余额' },
+    { command: 'checkin', description: '每日签到' },
+    { command: 'redeem', description: '兑换码' },
+    { command: 'model', description: '切换模型' },
+    { command: 'help', description: '帮助' },
+  ]);
+
+  try { migrateIfNeeded(); } catch (e) { console.error('[migrate]', e.message); }
+  try { const pn = importPending(); if (pn) console.log('[codes] 从网页导入兑换码', pn, '个'); } catch (e) { console.error('[codes]', e.message); }
+  let resumed = false;
+  try { resumed = fs.existsSync('data/shutdown.flag'); } catch {}
+  if (resumed) {
+    for (const g of listGroups()) {
+      await tg.sendMessage(g.id, '✅ 伺服器重启完成，已恢复运行。').catch(() => null);
+    }
+    try { fs.unlinkSync('data/shutdown.flag'); } catch {}
+  } else if (process.env.RUN_MINUTES) {
+    for (const g of listGroups()) await tg.sendMessage(g.id, '✅ 伺服器已上线。').catch(() => null);
+  }
+  try { const n = cleanupOldFiles(7); if (n) console.log('[workspace] 清理过期文件', n, '个'); } catch {}
+  scheduleRestartNotice();
+
+  let offset = 0;
+  for (;;) {
+    try {
+      const updates = await tg.getUpdates(offset, 30);
+      for (const u of updates) {
+        offset = u.update_id + 1;
+        if (u.callback_query && u.callback_query.data === 'stop') {
+          const cq0 = u.callback_query;
+          const ac0 = running.get(cq0.message?.chat?.id);
+          if (ac0) ac0.abort();
+          tg.answerCallbackQuery(cq0.id, ac0 ? '已停止' : '没有进行中的任务').catch(() => null);
+          continue;
+        }
+        if (u.callback_query) {
+          const cq = u.callback_query;
+          const cid = cq.message?.chat?.id;
+          if (cid) enqueue(cid, () => handleCallback(cq));
+          else handleCallback(cq).catch((e) => console.error('[cb]', e));
+          continue;
+        }
+        const msg = u.message || u.edited_message;
+        if (!msg) continue;
+        const mt = (msg.text ?? msg.caption ?? '').trim();
+        if (running.has(msg.chat.id) && mt && !mt.startsWith('/')) {
+          addPending(msg.chat.id, mt);
+          tg.sendMessage(msg.chat.id, '⏳ 处理中… 新要求已记下，当前这一步完成后会一起处理。').catch(() => null);
+        }
+        enqueue(msg.chat.id, () => handleMessage(msg));
+      }
+    } catch (e) {
+      console.error('[poll]', e.message);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
+process.on('SIGINT', () => { console.log('\nbye'); process.exit(0); });
+
+main().catch((e) => { console.error(e); process.exit(1); });

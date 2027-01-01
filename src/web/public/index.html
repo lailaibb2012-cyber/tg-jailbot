@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>猫毛 Bot · 管理后台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="login-wrap">
+  <div class="login-card">
+    <div class="brand-dot"></div>
+    <h1>猫毛 Bot 管理后台</h1>
+    <p class="muted">输入管理密码进入</p>
+    <input id="login-pass" type="password" placeholder="管理密码" autocomplete="current-password">
+    <button id="login-btn" class="btn-primary">登录</button>
+    <div id="login-err" class="err"></div>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="side-brand">
+      <span class="brand-dot small"></span>
+      <span>猫毛 Bot</span>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#dashboard" data-view="dashboard" class="nav-item active">
+        <svg viewBox="0 0 24 24"><path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>数据概览
+      </a>
+      <a href="#chats" data-view="chats" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M20 2H4a2 2 0 00-2 2v18l4-4h14a2 2 0 002-2V4a2 2 0 00-2-2z"/></svg>对话记录
+      </a>
+      <a href="#images" data-view="images" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 00-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2zM8.5 13.5l2.5 3 3.5-4.5 4.5 6H5l3.5-4.5z"/></svg>图片生成库
+      </a>
+      <a href="#accounts" data-view="accounts" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M16 11a4 4 0 10-8 0 4 4 0 008 0zm-8 2a6 6 0 1112 0 6 6 0 01-12 0zM2 20a6 6 0 0112 0H2z"/></svg>账号管理
+      </a>
+      <a href="#codes" data-view="codes" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M21 10V7a2 2 0 00-2-2h-3V2h-2v3H10V2H8v3H5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h3v3h2v-3h4v3h2v-3h3a2 2 0 002-2v-3a2 2 0 110-4zm-9 6h-2v-2h2v2zm0-4h-2v-2h2v2zm0-4h-2V6h2v2z"/></svg>兑换码
+      </a>
+      <a href="#sites" data-view="sites" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M4 4h16a2 2 0 012 2v12a2 2 0 01-2 2H4a2 2 0 01-2-2V6a2 2 0 012-2zm0 4v10h16V8H4zm2 2h5v2H6v-2zm0 4h8v2H6v-2z"/></svg>挂伺服器
+      </a>
+      <a href="#loads" data-view="loads" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M20.5 11H19V7a2 2 0 00-2-2h-4V3.5a2.5 2.5 0 00-5 0V5H4a2 2 0 00-2 2v3.8h1.5a2.7 2.7 0 010 5.4V20a2 2 0 002 2h4v-1.5a2.5 2.5 0 015 0V22h4a2 2 0 002-2v-4h1.5a2.5 2.5 0 000-5z"/></svg>用户加载
+      </a>
+      <a href="#persona" data-view="persona" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M12 2a5 5 0 015 5v2a5 5 0 01-10 0V7a5 5 0 015-5zm-7 18a7 7 0 0114 0H5z"/></svg>Bot 人设 / Prompt
+      </a>
+      <a href="#settings" data-view="settings" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M19.14 12.94a7.07 7.07 0 000-1.88l2.03-1.58a.5.5 0 00.12-.64l-1.92-3.32a.5.5 0 00-.6-.22l-2.39.96a7.03 7.03 0 00-1.62-.94l-.36-2.54a.5.5 0 00-.5-.42h-3.84a.5.5 0 00-.5.42l-.36 2.54c-.58.23-1.12.54-1.62.94l-2.39-.96a.5.5 0 00-.6.22L2.7 8.84a.5.5 0 00.12.64l2.03 1.58a7.07 7.07 0 000 1.88l-2.03 1.58a.5.5 0 00-.12.64l1.92 3.32a.5.5 0 00.6.22l2.39-.96c.5.4 1.04.71 1.62.94l.36 2.54a.5.5 0 00.5.42h3.84a.5.5 0 00.5-.42l.36-2.54c.58-.23 1.12-.54 1.62-.94l2.39.96a.5.5 0 00.6-.22l1.92-3.32a.5.5 0 00-.12-.64l-2.03-1.58zM12 15.5a3.5 3.5 0 110-7 3.5 3.5 0 010 7z"/></svg>系统设置
+      </a>
+    </nav>
+    <div class="side-foot">
+      <button id="logout" class="btn-ghost">退出登录</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 数据概览 -->
+    <section id="view-dashboard" class="view">
+      <header class="page-head">
+        <div><h2>数据概览</h2><p class="muted">Bot 今日运行情况</p></div>
+        <div style="display:flex;gap:8px"><button class="btn-outline" onclick="seedDemo()">生成演示数据</button><button class="btn-outline" onclick="loadDashboard()">刷新</button></div>
+      </header>
+      <div class="cards" id="stat-cards"></div>
+      <div class="panel">
+        <div class="panel-head">
+          <h3>近 7 天趋势</h3>
+          <div class="legend"><span><i class="dot accent"></i>对话量</span><span><i class="dot slate"></i>生图量</span></div>
+        </div>
+        <div id="chart" class="chart"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>最近活跃用户</h3></div>
+        <div id="recent-users" class="list"></div>
+      </div>
+    </section>
+
+    <!-- 对话记录 -->
+    <section id="view-chats" class="view hidden">
+      <header class="page-head">
+        <div><h2>对话记录</h2><p class="muted">查看用户的聊天内容</p></div>
+        <button class="btn-outline" onclick="loadChats()">刷新</button>
+      </header>
+      <div class="split" id="chat-split">
+        <div class="chat-list">
+          <div class="chat-tools">
+            <input id="chat-search" placeholder="搜索用户 / 内容" oninput="renderChatList()">
+            <select id="chat-date" onchange="renderChatList()"><option value="">全部日期</option></select>
+          </div>
+          <div id="sessions" class="sessions"></div>
+        </div>
+        <div class="chat-detail" id="chat-detail"><div class="empty">← 选择左边的一个会话</div></div>
+      </div>
+    </section>
+
+    <!-- 图片库 -->
+    <section id="view-images" class="view hidden">
+      <header class="page-head">
+        <div><h2>图片生成库</h2><p class="muted">用户发送 / Bot 生成过的图片</p></div>
+        <button class="btn-outline" onclick="loadImages()">刷新</button>
+      </header>
+      <div id="image-grid" class="image-grid"></div>
+    </section>
+
+    <!-- 账号管理 -->
+    <section id="view-accounts" class="view hidden">
+      <header class="page-head">
+        <div><h2>账号管理</h2><p class="muted">用户余额、签到、额度调整</p></div>
+        <button class="btn-outline" onclick="loadUsers()">刷新</button>
+      </header>
+      <div class="panel">
+        <div class="panel-head"><h3>用户列表</h3></div>
+        <div id="users" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- 兑换码 -->
+    <section id="view-codes" class="view hidden">
+      <header class="page-head">
+        <div><h2>兑换码</h2><p class="muted">生成 / 删除 / 查看兑换记录</p></div>
+        <button class="btn-outline" onclick="loadCodes()">刷新</button>
+      </header>
+      <div class="panel">
+        <div class="code-form">
+          <input id="c-code" placeholder="兑换码（留空自动生成）">
+          <input id="c-amount" type="number" placeholder="额度 / 名额数">
+          <input id="c-uses" type="number" placeholder="可兑次数" value="1">
+          <select id="c-kind"><option value="token">token 额度</option><option value="deploy">挂伺服器名额</option></select>
+          <button class="btn-primary" onclick="addCode()">生成</button>
+        </div>
+        <div id="codes" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- 挂伺服器 -->
+    <section id="view-sites" class="view hidden">
+      <header class="page-head">
+        <div><h2>挂伺服器</h2><p class="muted">用户部署到 Vercel 的网站</p></div>
+        <button class="btn-outline" onclick="loadSites()">刷新</button>
+      </header>
+      <div class="panel">
+        <div id="sites" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- 用户加载 -->
+    <section id="view-loads" class="view hidden">
+      <header class="page-head">
+        <div><h2>用户加载</h2><p class="muted">用户加载的技能和插件</p></div>
+        <button class="btn-outline" onclick="loadLoads()">刷新</button>
+      </header>
+      <div class="panel">
+        <div id="loads" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- 人设 -->
+    <section id="view-persona" class="view hidden">
+      <header class="page-head">
+        <div><h2>Bot 人设 / Prompt 管理</h2><p class="muted">改完点保存，bot 下一条消息就生效</p></div>
+      </header>
+      <div class="panel">
+        <div class="panel-head"><h3>破甲模式人设</h3></div>
+        <textarea id="p-system" class="textarea" rows="14" placeholder="留空 = 使用默认破甲人设"></textarea>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>创作模式人设</h3></div>
+        <textarea id="p-creative" class="textarea" rows="10" placeholder="留空 = 使用默认创作人设"></textarea>
+      </div>
+      <div class="row-end">
+        <span id="persona-msg" class="muted"></span>
+        <button class="btn-primary" onclick="savePersona()">保存人设</button>
+      </div>
+    </section>
+
+    <!-- 系统设置 -->
+    <section id="view-settings" class="view hidden">
+      <header class="page-head">
+        <div><h2>系统设置</h2><p class="muted">API 失效时在这里换一个新的</p></div>
+      </header>
+      <div class="panel">
+        <div class="panel-head"><h3>AI 接口（OpenAI 兼容）</h3></div>
+        <div class="form-grid">
+          <label>接口地址 Base URL
+            <input id="s-base" type="password" placeholder="接口地址（已隐藏，点进去可改）">
+          </label>
+          <label>API Key
+            <input id="s-key" type="password" placeholder="sk-...">
+          </label>
+          <label>模型
+            <input id="s-model" placeholder="deepseek-chat">
+          </label>
+          <label>每日签到额度（token）
+            <input id="s-daily" type="number">
+          </label>
+        </div>
+        <div class="row-end">
+          <span id="llm-msg" class="muted"></span>
+          <button class="btn-outline" onclick="testLlm()">测试连接</button>
+          <button class="btn-primary" onclick="saveSettings()">保存并立即生效</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden" onclick="this.classList.add('hidden')">
+  <img id="modal-img" src="">
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

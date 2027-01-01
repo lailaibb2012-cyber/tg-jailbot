@@ -1,0 +1,16 @@
+🐱 猫毛 Bot — 不设限的 AI 助手
+
+能做什么：
+• 聊天 / 写小说 / 剧本 / 各种创作
+• 写代码：小游戏、网页、脚本，直接出文件发你
+• APK：反编译、改包、回编译、签名、从源码打包
+• 挂网站上线（仅海外地区可访问）
+• 技能包：Word / Excel / PPT / PDF / 设计
+• 每日签到领 100 万 token，邀请好友再送 100 万
+
+常用指令：
+/start 主菜单 · /checkin 签到 · /invite 邀请好友
+/redeem 兑换码 · /usage 使用记录 · /recharge 充值
+
+👥 官方群：https://t.me/+OIAImnizCPcwY2Q9
+💳 充值联系：@Maomaotaiku
