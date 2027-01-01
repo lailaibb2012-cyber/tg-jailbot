@@ -137,10 +137,10 @@ function effectiveModel(st) {
 }
 
 const PACKAGES = [
-  { id: 'm1', title: '月卡 · 1000 万 token', desc: '1000 万 token，约 150 条对话', stars: 100, tokens: 10000000 },
-  { id: 'm3', title: '季卡 · 3000 万 token', desc: '3000 万 token，约 450 条对话', stars: 250, tokens: 30000000 },
-  { id: 'y1', title: '年卡 · 1.2 亿 token', desc: '1.2 亿 token，约 1800 条对话', stars: 800, tokens: 120000000 },
-  { id: 'vip', title: '至尊 · 3 亿 token', desc: '3 亿 token，约 4500 条对话', stars: 1800, tokens: 300000000 },
+  { id: 'p1', title: '1000 万 token', desc: '1000 万 token，约 150 条对话', stars: 25, tokens: 10000000 },
+  { id: 'p2', title: '3000 万 token', desc: '3000 万 token，约 450 条对话', stars: 60, tokens: 30000000 },
+  { id: 'p3', title: '1 亿 token', desc: '1 亿 token，约 1500 条对话', stars: 180, tokens: 100000000 },
+  { id: 'p4', title: '3 亿 token', desc: '3 亿 token，约 4500 条对话', stars: 450, tokens: 300000000 },
 ];
 
 function buyMenu() {
