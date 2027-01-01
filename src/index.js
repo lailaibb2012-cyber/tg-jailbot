@@ -31,6 +31,7 @@ const tg = new Telegram(cfg.token);
 const sessions = new Map();
 const queues = new Map();
 const pendingRedeem = new Set();
+const pendingUpload = new Map(); // userId -> 'skill' | 'plugin'
 const pendingPrivate = new Set();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_FILE = 'data/adminmode.json';
@@ -342,6 +343,15 @@ async function handleCallback(cq) {
     await tg.editMessageReplyMarkup(chatId, cq.message.message_id, { inline_keyboard: pg.rows });
     return;
   }
+  if (cq.data === 'quick:/load' || cq.data === 'quick:/addplugin') {
+    const mode = cq.data === 'quick:/load' ? 'skill' : 'plugin';
+    pendingUpload.set(userId, mode);
+    await tg.answerCallbackQuery(cq.id).catch(() => null);
+    await tg.sendMessage(chatId, mode === 'skill'
+      ? '📤 请上传技能文件（SKILL.md / .md / .zip）'
+      : '📤 请上传插件文件（.js 或 .json）');
+    return;
+  }
   if (cq.data?.startsWith('quick:')) {
     const cmdText = cq.data.slice(6);
     await handleMessage({ chat: { id: chatId }, from: { id: userId }, text: cmdText });
@@ -438,6 +448,87 @@ async function replyWithStatus(chatId, statusId, finalText) {
   } else {
     await sendChunks(chatId, finalText);
   }
+}
+
+async function handleUpload(msg, userId, chatId) {
+  const doc = msg.document;
+  const file = await tgDownloadFile(tg, doc.file_id);
+  const buf = Buffer.from(file.base64, 'base64');
+  const origName = String(doc.file_name || ('file-' + Date.now()));
+  const safeName = origName.replace(/[^\w.\-\u4e00-\u9fff]/g, '_').slice(0, 80);
+  const uploadDir = path.join(dirOf(userId), 'uploads');
+  fs.mkdirSync(uploadDir, { recursive: true });
+  const dest = path.join(uploadDir, safeName);
+  fs.writeFileSync(dest, buf);
+
+  const mode = pendingUpload.get(userId) || null;
+  pendingUpload.delete(userId);
+
+  if (mode === 'skill') {
+    let name = safeName.replace(/\.(md|zip)$/i, '').replace(/[^\w\-\u4e00-\u9fff]/g, '_') || 'skill';
+    let skillDir = path.join(cfg.dataDir, 'skills', name);
+    if (/\.zip$/i.test(safeName)) {
+      const tmp = path.join(cfg.workDir, '.sk-' + Date.now().toString(36));
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.mkdirSync(tmp, { recursive: true });
+      await runShellDirect('unzip -o -q "' + dest + '" -d "' + tmp + '"');
+      const find = (d) => {
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+          const p = path.join(d, e.name);
+          if (e.isDirectory()) { const r = find(p); if (r) return r; }
+          else if (e.name === 'SKILL.md') return p;
+        }
+        return null;
+      };
+      const skillMd = find(tmp);
+      if (!skillMd) { fs.rmSync(tmp, { recursive: true, force: true }); return '❌ 压缩包里没有 SKILL.md'; }
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.cpSync(path.dirname(skillMd), skillDir, { recursive: true });
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } else {
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(path.join(skillDir, 'SKILL.md'), buf);
+    }
+    try {
+      const md = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
+      const fm = md.match(/^name:\s*(.+)$/m);
+      if (fm && fm[1].trim()) {
+        const real = fm[1].trim().replace(/[^\w\-\u4e00-\u9fff]/g, '_');
+        if (real && real !== name) {
+          const realDir = path.join(cfg.dataDir, 'skills', real);
+          if (fs.existsSync(realDir)) fs.rmSync(realDir, { recursive: true, force: true });
+          fs.renameSync(skillDir, realDir);
+          name = real;
+          skillDir = realDir;
+        }
+      }
+    } catch { /* ignore */ }
+    const r = loadSkill(userId, name);
+    return (r.ok ? '✅ 技能已加载：' + name : '❌ ' + r.reason) + '\n📁 文件已保存到工作区 uploads/' + safeName;
+  }
+
+  if (mode === 'plugin') {
+    let name = safeName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'plugin';
+    let desc = '用户上传的插件';
+    let command = '';
+    if (/\.json$/i.test(safeName)) {
+      try {
+        const j = JSON.parse(buf.toString('utf8'));
+        name = String(j.name || name);
+        desc = String(j.desc || desc);
+        command = String(j.command || '');
+      } catch { return '❌ 插件 JSON 解析失败'; }
+    } else if (/\.js$/i.test(safeName)) {
+      command = 'node "' + dest + '"';
+    } else {
+      return '❌ 插件只支持 .js 或 .json';
+    }
+    const r = addPlugin(userId, { name, desc, command });
+    if (!r.ok) return '❌ ' + r.reason;
+    return '✅ 插件已加载：' + r.plugin.name + '\n📁 文件已保存到工作区 uploads/' + safeName;
+  }
+
+  return '📁 文件已保存到工作区：uploads/' + safeName;
 }
 
 async function handleMessage(msg) {
@@ -749,7 +840,10 @@ async function handleMessage(msg) {
       }
 
       case '/load': {
-        if (!arg) return tg.sendMessage(chatId, '用法：/load 技能名（如 kami-system），用 /skill 看可用技能');
+        if (!arg) {
+          pendingUpload.set(userId, 'skill');
+          return tg.sendMessage(chatId, '📤 请上传技能文件（SKILL.md / .md / .zip）');
+        }
         const r = loadSkill(userId, arg);
         return tg.sendMessage(chatId, r.ok ? `✅ 已加载技能「${arg}」到你的名下` : `❌ ${r.reason}`);
       }
@@ -768,6 +862,10 @@ async function handleMessage(msg) {
       }
 
       case '/addplugin': {
+        if (!arg) {
+          pendingUpload.set(userId, 'plugin');
+          return tg.sendMessage(chatId, '📤 请上传插件文件（.js 或 .json）');
+        }
         const [nm, ...restParts] = arg.split('|');
         const rest = restParts.join('|');
         const i = rest.indexOf('|');
@@ -903,6 +1001,11 @@ async function handleMessage(msg) {
     return sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token）。\n发 /checkin 签到，或发 /buy 用 Telegram Stars 购买兑换码，也可以 /recharge 联系充值。');
   }
 
+  // ---------- 文档上传（技能 / 插件 / 普通文件） ----------
+  if (msg.document) {
+    return handleUpload(msg, userId, chatId);
+  }
+
   // ---------- 图片（视觉模型） ----------
   if (msg.photo?.length) {
     const sess = getSession(chatId);
@@ -913,7 +1016,11 @@ async function handleMessage(msg) {
     // 存一份到 data/images，网页后台的「图片生成库」能看
     try {
       const ext = img.mime === 'image/png' ? 'png' : img.mime === 'image/webp' ? 'webp' : 'jpg';
-      fs.writeFileSync(path.join(imagesDir, `img-${Date.now()}.${ext}`), Buffer.from(img.base64, 'base64'));
+      const pbuf = Buffer.from(img.base64, 'base64');
+      fs.writeFileSync(path.join(imagesDir, `img-${Date.now()}.${ext}`), pbuf);
+      const upDir = path.join(dirOf(userId), 'uploads');
+      fs.mkdirSync(upDir, { recursive: true });
+      fs.writeFileSync(path.join(upDir, `photo-${Date.now()}.${ext}`), pbuf);
     } catch { /* ignore */ }
     const dataUrl = `data:${img.mime};base64,${img.base64}`;
     sess.messages.push({

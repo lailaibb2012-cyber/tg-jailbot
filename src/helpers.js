@@ -23,7 +23,7 @@ export function runShellDirect(command, timeoutMs = 60000) {
 
 export async function tgDownloadFile(tg, fileId) {
   const file = await tg.call('getFile', { file_id: fileId });
-  const url = `https://api.telegram.org/file/bot${tg.token}/${file.file_path}`;
+  const url = `${tg.base}/file/bot${tg.token}/${file.file_path}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`下载文件失败 HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
