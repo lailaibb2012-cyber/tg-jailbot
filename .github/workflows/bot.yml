@@ -49,12 +49,14 @@ jobs:
           else
             sudo ln -sf "$(command -v apktool)" /usr/local/bin/apktool || true
           fi
-          # jadx：下载 release 并软链
+          # jadx：下载 release，用 wrapper 脚本（软链会让它算错 home）
           if ! command -v jadx >/dev/null 2>&1; then
             curl -sSL -o /tmp/jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip || true
             if [ -s /tmp/jadx.zip ]; then
               sudo mkdir -p /opt/jadx && sudo unzip -qo /tmp/jadx.zip -d /opt/jadx || true
-              sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx || true
+              printf '#!/bin/sh\nexec /opt/jadx/bin/jadx "$@"\n' | sudo tee /usr/local/bin/jadx >/dev/null
+              sudo chmod +x /usr/local/bin/jadx || true
+              sudo chmod +x /opt/jadx/bin/jadx || true
             fi
           fi
           echo "--- tool check ---"

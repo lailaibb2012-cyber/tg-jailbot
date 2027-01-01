@@ -35,8 +35,11 @@ function sdkAndroidJar() {
     const plat = path.join(d, 'platforms');
     if (!fs.existsSync(plat)) continue;
     let vers = [];
-    try { vers = fs.readdirSync(plat).sort().reverse(); } catch { continue; }
-    for (const v of vers) {
+    try { vers = fs.readdirSync(plat); } catch { continue; }
+    // 优先稳定版（跳过 beta / preview / rc），版本号高的优先
+    const stable = vers.filter((v) => !/beta|preview|alpha|rc/i.test(v)).sort().reverse();
+    const rest = vers.filter((v) => /beta|preview|alpha|rc/i.test(v)).sort().reverse();
+    for (const v of [...stable, ...rest]) {
       const p = path.join(plat, v, 'android.jar');
       if (fs.existsSync(p)) return p;
     }
