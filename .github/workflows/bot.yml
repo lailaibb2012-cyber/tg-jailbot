@@ -68,7 +68,7 @@ jobs:
               node src/index.js >> bot.log 2>&1 &
               PID=$!
             fi
-            if [ $((i % 8)) -eq 0 ]; then sync_data; fi
+            sync_data
           done
           kill $PID 2>/dev/null || true
           sync_data
