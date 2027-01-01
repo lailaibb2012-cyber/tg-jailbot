@@ -22,6 +22,26 @@ async function requestCompletion(url, key, body, signal) {
   return { res, text, data };
 }
 
+// 单次请求：独立 AbortController，超时可重试
+async function attemptCompletion({ url, key, body, timeoutMs, userSignal }) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
+  const onUserAbort = () => ctrl.abort(new Error('user-abort'));
+  if (userSignal) {
+    if (userSignal.aborted) ctrl.abort(new Error('user-abort'));
+    else userSignal.addEventListener('abort', onUserAbort, { once: true });
+  }
+  try {
+    const r = await requestCompletion(url, key, body, ctrl.signal);
+    return { ...r, timedOut: false };
+  } catch (e) {
+    return { res: null, text: '', data: null, error: e, timedOut: ctrl.signal.aborted && !userSignal?.aborted };
+  } finally {
+    clearTimeout(timer);
+    if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
+  }
+}
+
 export async function chatCompletion(messages, {
   model,
   tools,
@@ -29,10 +49,11 @@ export async function chatCompletion(messages, {
   maxTokens,
   reasoningEffort,
   signal,
-  timeoutMs = 90000,
+  timeoutMs = 180000,
 } = {}) {
   const st = getSettings();
   const base = String(st.llmBase || cfg.llmBase).replace(/\/+$/, '');
+  const url = `${base}/chat/completions`;
   const key = st.useBackup ? (cfg.llmBackupKey || st.llmKey || cfg.llmKey) : (st.llmKey || cfg.llmKey);
   const mdl = chooseModel(st, model);
   const body = {
@@ -48,44 +69,44 @@ export async function chatCompletion(messages, {
     body.tool_choice = 'auto';
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  if (signal) { if (signal.aborted) ctrl.abort(); else signal.addEventListener('abort', () => ctrl.abort(), { once: true }); }
-  try {
-    let result;
-    try {
-      result = await requestCompletion(`${base}/chat/completions`, key, body, ctrl.signal);
-    } catch (e) {
-      // 主线路网络失败 → 用备用 key 再试一次，用户无需手动切换也能拿到回复
-      if (!st.useBackup && cfg.llmBackupKey && !ctrl.signal.aborted) {
-        const fb = await requestCompletion(`${base}/chat/completions`, cfg.llmBackupKey, { ...body, model: cfg.llmModel }, ctrl.signal);
-        if (fb.res.ok && fb.data?.choices?.[0]?.message) return fb.data;
-      }
-      throw e;
-    }
+  // 最多尝试 3 次：超时 / 网络抖动自动重试，不把长任务直接打断
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    if (signal?.aborted) throw new Error('已停止');
+    const wait = i === 0 ? timeoutMs : Math.min(timeoutMs * (i + 1), 300000);
+    const r = await attemptCompletion({ url, key, body, timeoutMs: wait, userSignal: signal });
 
-    const { res, text, data } = result;
-    if (!res.ok || !data) {
-      const msg = data?.error?.message || text.slice(0, 500) || `HTTP ${res.status}`;
-      // 备用线路配的模型名（如 claude-sonnet-5-6）接口不存在 → 换成主模型名重试
-      if (st.useBackup && mdl !== cfg.llmModel && !ctrl.signal.aborted) {
-        const retry = await requestCompletion(`${base}/chat/completions`, key, { ...body, model: cfg.llmModel }, ctrl.signal);
-        if (retry.res.ok && retry.data?.choices?.[0]?.message) return retry.data;
+    if (r.res && r.res.ok && r.data?.choices?.[0]?.message) return r.data;
+
+    // 明确的接口错误
+    if (r.res && !r.res.ok) {
+      const msg = r.data?.error?.message || r.text.slice(0, 500) || `HTTP ${r.res.status}`;
+      // 备用线路模型名不存在 → 换成主模型名重试
+      if (st.useBackup && mdl !== cfg.llmModel) {
+        const retry = await attemptCompletion({ url, key, body: { ...body, model: cfg.llmModel }, timeoutMs: wait, userSignal: signal });
+        if (retry.res?.ok && retry.data?.choices?.[0]?.message) return retry.data;
       }
-      // 主 key 鉴权 / 限流 / 5xx → 备用 key 兜底
-      if (!st.useBackup && cfg.llmBackupKey && key !== cfg.llmBackupKey && !ctrl.signal.aborted) {
-        const fb = await requestCompletion(`${base}/chat/completions`, cfg.llmBackupKey, { ...body, model: cfg.llmModel }, ctrl.signal);
-        if (fb.res.ok && fb.data?.choices?.[0]?.message) return fb.data;
+      // 主 key 出错 → 备用 key 兜底
+      if (!st.useBackup && cfg.llmBackupKey && key !== cfg.llmBackupKey) {
+        const fb = await attemptCompletion({ url, key: cfg.llmBackupKey, body: { ...body, model: cfg.llmModel }, timeoutMs: wait, userSignal: signal });
+        if (fb.res?.ok && fb.data?.choices?.[0]?.message) return fb.data;
       }
-      throw new Error(`LLM 接口错误 ${res.status}: ${msg}`);
+      lastErr = new Error(`LLM 接口错误 ${r.res.status}: ${msg}`);
+      // 4xx 不重试（除 429），直接抛出
+      if (r.res.status >= 400 && r.res.status < 500 && r.res.status !== 429) throw lastErr;
+    } else if (r.timedOut) {
+      lastErr = new Error('LLM 响应超时');
+    } else if (r.error) {
+      lastErr = r.error;
+    } else if (r.data && !r.data.choices?.[0]?.message) {
+      lastErr = new Error(`LLM 返回格式异常: ${String(r.text).slice(0, 300)}`);
+    } else {
+      lastErr = new Error('LLM 请求失败');
     }
-    if (!data.choices?.[0]?.message) {
-      throw new Error(`LLM 返回格式异常: ${text.slice(0, 500)}`);
-    }
-    return data;
-  } finally {
-    clearTimeout(timer);
+    console.warn(`[llm] 第 ${i + 1} 次失败: ${lastErr.message}`);
+    if (i < 2) await new Promise((res) => setTimeout(res, 1500));
   }
+  throw lastErr || new Error('LLM 请求失败');
 }
 
 // 线路健康探测：用极短请求确认指定 key + 模型能正常回答

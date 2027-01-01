@@ -477,6 +477,39 @@ function chargeStep(userId, tokens) {
   if (n > 0) spend(userId, n);
 }
 
+// 压缩较早的工具输出，控制上下文长度（长任务不会越跑越慢）
+function compactMessages(messages) {
+  const n = messages.length;
+  return messages.map((m, i) => {
+    if (i >= n - 8) return m;
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1200) {
+      return { ...m, content: m.content.slice(0, 1200) + '\n…[较早的工具输出已压缩，如需可重新调用工具]' };
+    }
+    return m;
+  });
+}
+
+// 包一层重试：超时 / 网络抖动不让整个任务直接挂掉
+async function callModel(messages, opts, ac) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await gate.run(
+        () => chatCompletion(messages, { ...opts, signal: ac.signal, timeoutMs: 180000 }),
+        { timeoutMs: 300000 },
+      );
+      if (r.busy) return { busy: true };
+      return { value: r.value };
+    } catch (e) {
+      lastErr = e;
+      if (ac.signal.aborted) throw e;
+      console.warn('[model] 第 ' + (attempt + 1) + ' 次失败：' + e.message);
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw lastErr;
+}
+
 async function sendBillingNote(chatId, userId, charged) {
   const bal = getUser(userId).balance;
   await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
@@ -1229,11 +1262,26 @@ async function handleMessage(msg) {
       const messages = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages];
       const toolList = [...ALL_TOOLS, ...userPluginTools(userId)];
       let res;
-      const gated = await gate.run(() => chatCompletion(messages, { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', signal: ac.signal }));
+      let gated;
+      try {
+        gated = await callModel(compactMessages(messages), { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal' }, ac);
+      } catch (e) {
+        // 超时/网络失败：保留进度，给「继续」按钮
+        ok = false;
+        sess.save();
+        if (statusId) await tg.editMessageText(chatId, statusId, '⏱ 这一步模型响应超时，进度已保留。', {}).catch(() => null);
+        await sendChunks(chatId, '⏱ 这一步模型响应超时（任务进度已保留，不是出错）。\n点下面的「继续」就能接着做。', {
+          reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] },
+        });
+        return;
+      }
       if (gated.busy) {
         ok = false;
+        sess.save();
         if (statusId) await tg.deleteMessage(chatId, statusId);
-        await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。');
+        await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', {
+          reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] },
+        });
         return;
       }
       res = gated.value;
@@ -1251,8 +1299,8 @@ async function handleMessage(msg) {
       // 只思考不出正文（内容为空且没工具调用）→ 关掉思考重试一次
       if (!calls.length && !String(choice.content || '').trim()) {
         console.warn('[empty] 模型只输出思考，重试一次');
-        const g2 = await gate.run(() => chatCompletion(messages, { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096, signal: ac.signal, timeoutMs: 60000 }));
-        if (g2.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
+        const g2 = await callModel(compactMessages(messages), { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096 }, ac);
+        if (g2.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
         res = g2.value;
         if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
         choice = res.choices[0].message;
@@ -1261,8 +1309,11 @@ async function handleMessage(msg) {
 
       if (!calls.length && !String(choice.content || '').trim()) {
         ok = false;
+        sess.save();
         if (statusId) await tg.deleteMessage(chatId, statusId);
-        await sendChunks(chatId, BUSY);
+        await sendChunks(chatId, '⚠️ 模型这一轮没有返回内容（可能是上下文太长）。进度已保留，点下面按钮继续，或者发 /new 清空记忆后重试。', {
+          reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }], [{ text: '🧹 清空记忆', callback_data: 'quick:/new' }]] },
+        });
         return;
       }
 
@@ -1306,8 +1357,8 @@ async function handleMessage(msg) {
       steps.push('整理最终答复…');
       renderStatus();
       const msgs = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages, { role: 'user', content: '（系统提示）请根据以上工具结果，直接输出最终答复，不要再调用工具。' }];
-      const gs = await gate.run(() => chatCompletion(msgs, { model: effectiveModel(st), tools: undefined, signal: ac.signal }));
-      if (gs.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
+      const gs = await callModel(compactMessages(msgs), { model: effectiveModel(st), tools: undefined }, ac);
+      if (gs.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
       const res = gs.value;
       if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
       const content = String(res.choices[0].message.content || '').trim();
@@ -1353,8 +1404,17 @@ async function handleMessage(msg) {
     }
     ok = false;
     console.error('[agent]', e);
+    sess.save();
+    const em = String(e?.message || e);
+    const transient = /超时|timeout|aborted|ECONN|fetch failed|socket|network|502|503|504|429/i.test(em);
     if (statusId) await tg.deleteMessage(chatId, statusId);
-    await sendChunks(chatId, BUSY);
+    if (transient) {
+      await sendChunks(chatId, '⏱ 模型这一步超时/网络抖动（任务进度已保留）。\n点下面的「继续」接着做。', {
+        reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] },
+      });
+    } else {
+      await sendChunks(chatId, BUSY + '\n' + em.slice(0, 200));
+    }
   } finally {
     typing.stop();
     if (running.get(chatId) === ac) running.delete(chatId);
