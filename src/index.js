@@ -618,7 +618,10 @@ async function handleMessage(msg) {
         ].join('\n');
         return tg.sendMessage(chatId, txt, {
           reply_markup: {
-            inline_keyboard: menuPage(0, userId).rows,
+            inline_keyboard: [
+              [{ text: '💎 购买 token', callback_data: 'quick:/buy' }, { text: '💳 充值', callback_data: 'quick:/recharge' }],
+              ...menuPage(0, userId).rows,
+            ],
           },
         });
       }
@@ -631,6 +634,7 @@ async function handleMessage(msg) {
             '/start — 主菜单（余额、快捷按钮）',
             '/checkin — 每日签到',
             '/redeem — 兑换码',
+            '/buy — 💎 用 Stars 购买 token 兑换码',
             '/model — 换模型',
             '/help all — 查看全部命令',
             '',
@@ -641,7 +645,7 @@ async function handleMessage(msg) {
           '📖 全部命令',
           '',
           '/start /help /help all',
-          '/checkin /balance /redeem',
+          '/checkin /balance /redeem /buy',
           '/model /creative /normal /new',
           '/plugins — 已装插件',
           '/skill — 可用技能',
@@ -894,7 +898,7 @@ async function handleMessage(msg) {
 
   // ---------- 额度检查 ----------
   if (user.balance <= -OVERDRAFT) {
-    return sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token）。发 /checkin 签到，或用 /recharge 充值后再试。');
+    return sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token）。\n发 /checkin 签到，或发 /buy 用 Telegram Stars 购买兑换码，也可以 /recharge 联系充值。');
   }
 
   // ---------- 图片（视觉模型） ----------
@@ -972,7 +976,7 @@ async function handleMessage(msg) {
       if (getUser(userId).balance <= -OVERDRAFT) {
         ok = false;
         if (statusId) await tg.deleteMessage(chatId, statusId);
-        await sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token），已停止。请 /checkin 签到或 /recharge 充值。');
+        await sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token），已停止。\n请 /checkin 签到，或发 /buy 用 Stars 购买兑换码，也可以 /recharge 充值。');
         return;
       }
       const extra = drainPending(chatId);
@@ -1254,6 +1258,7 @@ async function main() {
     { command: 'start', description: '主菜单 / 余额' },
     { command: 'checkin', description: '每日签到' },
     { command: 'redeem', description: '兑换码' },
+    { command: 'buy', description: '购买 token 兑换码' },
     { command: 'model', description: '切换模型' },
     { command: 'help', description: '帮助' },
   ]);
