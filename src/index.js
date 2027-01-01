@@ -25,6 +25,7 @@ import { extractAndSendFiles } from './files.js';
 import { pluginInfo } from './plugins/index.js';
 import { scan, skillInfo } from './plugins/skill.js';
 import { runShellDirect, tgDownloadFile } from './helpers.js';
+import { startDataSync, syncData } from './datasync.js';
 
 const tg = new Telegram(cfg.token);
 const sessions = new Map();
@@ -1293,6 +1294,7 @@ async function main() {
   }
   try { const n = cleanupOldFiles(7); if (n) console.log('[workspace] 清理过期文件', n, '个'); } catch {}
   scheduleRestartNotice();
+  startDataSync(30000);
 
   let offset = 0;
   for (;;) {
@@ -1335,6 +1337,7 @@ async function main() {
 }
 
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
-process.on('SIGINT', () => { console.log('\nbye'); process.exit(0); });
+process.on('SIGINT', async () => { await syncData('sigint').catch(() => {}); console.log('\nbye'); process.exit(0); });
+process.on('SIGTERM', async () => { await syncData('sigterm').catch(() => {}); process.exit(0); });
 
 main().catch((e) => { console.error(e); process.exit(1); });
