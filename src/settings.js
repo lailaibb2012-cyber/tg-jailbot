@@ -13,6 +13,7 @@ function defaults() {
     llmKey: cfg.llmKey,
     useBackup: false,
     llmModel: cfg.llmModel,
+    llmVisionModel: cfg.llmVisionModel,
     systemPrompt: '',
     creativePrompt: '',
     dailyTokens: cfg.dailyTokens,

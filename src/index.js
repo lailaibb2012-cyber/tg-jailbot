@@ -14,7 +14,8 @@ import { getLoads, loadSkill, unloadSkill, addPlugin, delPlugin } from './loads.
 import { getUserTokens, setUserTokens } from './usertokens.js';
 import { inviteLink, recordInvite, inviteCount, claimMilestones, milestoneStatus } from './refs.js';
 import { addUsage, listUsage } from './usage.js';
-import { usageOf, quotaOf, fmtBytes, cleanupOldFiles, dirOf } from './userspace.js';
+import { usageOf, quotaOf, fmtBytes, cleanupOldFiles, dirOf, listFiles, saveUpload, removeFile, clearUploads } from './userspace.js';
+import { visionRead, ocrImage, tesseractRead, visionModel } from './ocr.js';
 import * as gate from './gate.js';
 import { migrateIfNeeded } from './migrate.js';
 import { importPending } from './pendingcodes.js';
@@ -32,6 +33,7 @@ const sessions = new Map();
 const queues = new Map();
 const pendingRedeem = new Set();
 const pendingUpload = new Map(); // userId -> 'skill' | 'plugin'
+const wsSnaps = new Map(); // messageId -> [rel,...] 工作区列表快照
 const pendingPrivate = new Set();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_FILE = 'data/adminmode.json';
@@ -91,7 +93,7 @@ const MENU_CMDS = [
   { label: '💳 充值余额', cmd: '/recharge' },
   { label: '💎 购买兑换码', cmd: '/buy' },
   { label: '📊 使用记录', cmd: '/usage' },
-  { label: '🗂 我的工作区', cmd: '/workspace' },
+  { label: '🗂 我的工作区 / 文件', cmd: '/workspace' },
   { label: '🔗 邀请好友', cmd: '/invite' },
   { label: '👥 官方群 +100万', cmd: '/joingroup' },
   { label: '🔄 换模型', cmd: '/model' },
@@ -343,6 +345,34 @@ async function handleCallback(cq) {
     await tg.editMessageReplyMarkup(chatId, cq.message.message_id, { inline_keyboard: pg.rows });
     return;
   }
+  if (cq.data?.startsWith('ws:')) {
+    const op = cq.data.split(':')[1];
+    const idx = Number(cq.data.split(':')[2] || 0);
+    const snap = wsSnaps.get(cq.message.message_id) || listFiles(userId).slice(0, 10).map((f) => f.rel);
+    if (op === 'g') {
+      const rel = snap[idx];
+      const f = listFiles(userId).find((x) => x.rel === rel);
+      if (!f) { await tg.sendMessage(chatId, '❌ 文件已经不在了（可能已过期清理）'); return; }
+      try { await tg.sendDocument(chatId, f.abs, '📄 ' + f.rel + '（' + fmtBytes(f.size) + '）'); }
+      catch (e) { await tg.sendMessage(chatId, '❌ 发送失败：' + e.message); }
+      return;
+    }
+    if (op === 'd') {
+      const rel = snap[idx];
+      if (rel) removeFile(userId, rel);
+      await sendWorkspace(chatId, userId, cq.message.message_id);
+      return;
+    }
+    if (op === 'clr') {
+      clearUploads(userId);
+      await sendWorkspace(chatId, userId, cq.message.message_id);
+      return;
+    }
+    if (op === 'r') {
+      await sendWorkspace(chatId, userId, cq.message.message_id);
+      return;
+    }
+  }
   if (cq.data === 'quick:/load' || cq.data === 'quick:/addplugin') {
     const mode = cq.data === 'quick:/load' ? 'skill' : 'plugin';
     pendingUpload.set(userId, mode);
@@ -453,13 +483,11 @@ async function replyWithStatus(chatId, statusId, finalText) {
 async function handleUpload(msg, userId, chatId) {
   const doc = msg.document;
   const file = await tgDownloadFile(tg, doc.file_id);
-  const buf = Buffer.from(file.base64, 'base64');
-  const origName = String(doc.file_name || ('file-' + Date.now()));
-  const safeName = origName.replace(/[^\w.\-\u4e00-\u9fff]/g, '_').slice(0, 80);
-  const uploadDir = path.join(dirOf(userId), 'uploads');
-  fs.mkdirSync(uploadDir, { recursive: true });
-  const dest = path.join(uploadDir, safeName);
-  fs.writeFileSync(dest, buf);
+  const buf = file.buf || Buffer.from(file.base64, 'base64');
+  const saved = saveUpload(userId, buf, String(doc.file_name || ('file-' + Date.now())));
+  const safeName = saved.name;
+  const dest = saved.abs;
+  const savedLine = '📁 该文件已放置在工作区，可随时调用\n📄 ' + saved.rel + '（' + fmtBytes(saved.size) + '）\n🗂 发 /workspace 查看 / 取回文件';
 
   const mode = pendingUpload.get(userId) || null;
   pendingUpload.delete(userId);
@@ -481,7 +509,11 @@ async function handleUpload(msg, userId, chatId) {
         return null;
       };
       const skillMd = find(tmp);
-      if (!skillMd) { fs.rmSync(tmp, { recursive: true, force: true }); return '❌ 压缩包里没有 SKILL.md'; }
+      if (!skillMd) {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        await tg.sendMessage(chatId, '❌ 压缩包里没有 SKILL.md\n' + savedLine);
+        return { done: true };
+      }
       fs.mkdirSync(skillDir, { recursive: true });
       fs.cpSync(path.dirname(skillMd), skillDir, { recursive: true });
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -504,7 +536,8 @@ async function handleUpload(msg, userId, chatId) {
       }
     } catch { /* ignore */ }
     const r = loadSkill(userId, name);
-    return (r.ok ? '✅ 技能已加载：' + name : '❌ ' + r.reason) + '\n📁 文件已保存到工作区 uploads/' + safeName;
+    await tg.sendMessage(chatId, (r.ok ? '✅ 技能已加载：' + name : '❌ ' + r.reason) + '\n' + savedLine);
+    return { done: true };
   }
 
   if (mode === 'plugin') {
@@ -517,18 +550,81 @@ async function handleUpload(msg, userId, chatId) {
         name = String(j.name || name);
         desc = String(j.desc || desc);
         command = String(j.command || '');
-      } catch { return '❌ 插件 JSON 解析失败'; }
+      } catch {
+        await tg.sendMessage(chatId, '❌ 插件 JSON 解析失败\n' + savedLine);
+        return { done: true };
+      }
     } else if (/\.js$/i.test(safeName)) {
       command = 'node "' + dest + '"';
     } else {
-      return '❌ 插件只支持 .js 或 .json';
+      await tg.sendMessage(chatId, '❌ 插件只支持 .js 或 .json\n' + savedLine);
+      return { done: true };
     }
     const r = addPlugin(userId, { name, desc, command });
-    if (!r.ok) return '❌ ' + r.reason;
-    return '✅ 插件已加载：' + r.plugin.name + '\n📁 文件已保存到工作区 uploads/' + safeName;
+    if (!r.ok) {
+      await tg.sendMessage(chatId, '❌ ' + r.reason + '\n' + savedLine);
+      return { done: true };
+    }
+    await tg.sendMessage(chatId, '✅ 插件已加载：' + r.plugin.name + '\n' + savedLine);
+    return { done: true };
   }
 
-  return '📁 文件已保存到工作区：uploads/' + safeName;
+  // 普通文件：已存工作区，通知用户
+  await tg.sendMessage(chatId, savedLine);
+  return { done: false, saved };
+}
+
+// 其它媒体（语音 / 音频 / 视频 / 动画 / 贴纸）一律存工作区并通知
+async function saveMedia(msg, media, userId, chatId) {
+  try {
+    const file = await tgDownloadFile(tg, media.file_id);
+    const buf = file.buf || Buffer.from(file.base64, 'base64');
+    const ext = file.ext && file.ext !== '.bin' ? file.ext : '.bin';
+    const kind = msg.audio ? 'audio' : msg.voice ? 'voice' : msg.video ? 'video'
+      : msg.video_note ? 'video-note' : msg.animation ? 'anim' : 'sticker';
+    const saved = saveUpload(userId, buf, `${kind}-${Date.now()}${ext}`);
+    await tg.sendMessage(chatId, '📁 该文件已放置在工作区，可随时调用\n📄 ' + saved.rel + '（' + fmtBytes(saved.size) + '）\n🗂 发 /workspace 查看 / 取回文件').catch(() => null);
+  } catch (e) {
+    console.error('[media]', e.message);
+    await tg.sendMessage(chatId, '⚠️ 文件保存失败：' + e.message).catch(() => null);
+  }
+}
+
+// 工作区列表（文字 + 按钮）
+function workspaceView(userId) {
+  const files = listFiles(userId);
+  const used = usageOf(userId);
+  const quota = quotaOf(userId);
+  const lines = files.slice(0, 30).map((f, i) => `${i + 1}. 📄 ${f.rel} · ${fmtBytes(f.size)}`);
+  const txt = [
+    '🗂 我的工作区',
+    `已用：${fmtBytes(used)} / ${fmtBytes(quota)} · 文件 ${files.length} 个`,
+    '上传的图片 / 文档 / 语音 / 视频都会自动存在这里，7 天没动过会自动清理。',
+    '',
+    files.length ? lines.join('\n') + (files.length > 30 ? `\n…还有 ${files.length - 30} 个` : '') : '（还没有文件，直接发文件/图片给我就行）',
+  ].join('\n');
+  const rows = files.slice(0, 10).map((f, i) => ([
+    { text: '📥 ' + f.name.slice(0, 26), callback_data: 'ws:g:' + i },
+    { text: '🗑', callback_data: 'ws:d:' + i },
+  ]));
+  if (files.length) rows.push([{ text: '🔄 刷新', callback_data: 'ws:r' }, { text: '🧹 清空 uploads', callback_data: 'ws:clr' }]);
+  return { txt, rows, files: files.slice(0, 10).map((f) => f.rel) };
+}
+
+async function sendWorkspace(chatId, userId, editMsgId) {
+  const v = workspaceView(userId);
+  let mid = editMsgId;
+  if (editMsgId) {
+    await tg.editMessageText(chatId, editMsgId, v.txt, { reply_markup: { inline_keyboard: v.rows } }).catch(() => null);
+  } else {
+    const m = await tg.sendMessage(chatId, v.txt, { reply_markup: { inline_keyboard: v.rows } }).catch(() => null);
+    mid = m?.message_id;
+  }
+  if (mid) {
+    wsSnaps.set(mid, v.files);
+    if (wsSnaps.size > 200) wsSnaps.delete(wsSnaps.keys().next().value);
+  }
+  return v.txt;
 }
 
 async function handleMessage(msg) {
@@ -728,8 +824,10 @@ async function handleMessage(msg) {
             '/redeem — 兑换码',
             '/buy — 💎 用 Stars 购买 token 兑换码',
             '/model — 换模型',
+            '/workspace — 🗂 我的工作区（上传的文件都在这，可一键取回）',
             '/help all — 查看全部命令',
             '',
+            '发图片给我 → 自动读图里的文字（OCR）；发文件/语音/视频 → 自动存进工作区。',
             '其他模式：/creative 创作 · /normal 破甲 · /new 清空记忆',
           ].join('\n'));
         }
@@ -743,7 +841,11 @@ async function handleMessage(msg) {
           '/skill — 可用技能',
           '/load 技能名 · /unload 技能名 · /loads',
           '/addplugin 名字|描述|命令 · /delplugin 名字',
+          '/workspace — 工作区文件（/files 同义）',
           '/status · /id · /sh 命令',
+          '',
+          '上传的图片 / 文档 / 语音 / 视频会自动存到工作区 uploads/，并提示保存位置。',
+          '发图片会直接读图：图片文字用 OCR，画面内容用视觉模型。',
         ].join('\n'));
       }
 
@@ -915,10 +1017,9 @@ async function handleMessage(msg) {
         });
       }
 
-      case '/workspace': {
-        const used = usageOf(userId);
-        const quota = quotaOf(userId);
-        return tg.sendMessage(chatId, '🗂 你的工作区\n已用：' + fmtBytes(used) + ' / ' + fmtBytes(quota) + '\n文件 7 天未使用会自动清理\n目录：' + dirOf(userId));
+      case '/workspace':
+      case '/files': {
+        return sendWorkspace(chatId, userId);
       }
 
       case '/usage': {
@@ -996,58 +1097,67 @@ async function handleMessage(msg) {
     return doRedeem(chatId, userId, text);
   }
 
+  // ---------- 文档上传（技能 / 插件 / 普通文件）—— 任何文件都会存进工作区 ----------
+  let uploadNote = '';
+  if (msg.document) {
+    const r = await handleUpload(msg, userId, chatId);
+    if (r.done) return;
+    uploadNote = `\n\n[用户刚上传了文件，已保存到工作区：${r.saved.rel}（${fmtBytes(r.saved.size)}）。需要时用 read_file / ocr_image 等工具读取]`;
+    if (!text) return;
+  }
+
+  // ---------- 其它媒体（语音 / 音频 / 视频 / 动画 / 贴纸）一律存工作区 ----------
+  const media = msg.audio || msg.voice || msg.video || msg.video_note || msg.animation || msg.sticker;
+  if (media) {
+    await saveMedia(msg, media, userId, chatId);
+    return;
+  }
+
   // ---------- 额度检查 ----------
   if (user.balance <= -OVERDRAFT) {
     return sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token）。\n发 /checkin 签到，或发 /buy 用 Telegram Stars 购买兑换码，也可以 /recharge 联系充值。');
   }
 
-  // ---------- 文档上传（技能 / 插件 / 普通文件） ----------
-  if (msg.document) {
-    return handleUpload(msg, userId, chatId);
-  }
-
-  // ---------- 图片（视觉模型） ----------
+  // ---------- 图片：存工作区 + 读图/OCR ----------
   if (msg.photo?.length) {
     const sess = getSession(chatId);
-    const st = getSettings();
-    const model = cfg.llmVisionModel || st.llmModel;
     const fileId = msg.photo[msg.photo.length - 1].file_id;
     const img = await tgDownloadFile(tg, fileId);
-    // 存一份到 data/images，网页后台的「图片生成库」能看
-    try {
-      const ext = img.mime === 'image/png' ? 'png' : img.mime === 'image/webp' ? 'webp' : 'jpg';
-      const pbuf = Buffer.from(img.base64, 'base64');
-      fs.writeFileSync(path.join(imagesDir, `img-${Date.now()}.${ext}`), pbuf);
-      const upDir = path.join(dirOf(userId), 'uploads');
-      fs.mkdirSync(upDir, { recursive: true });
-      fs.writeFileSync(path.join(upDir, `photo-${Date.now()}.${ext}`), pbuf);
-    } catch { /* ignore */ }
-    const dataUrl = `data:${img.mime};base64,${img.base64}`;
-    sess.messages.push({
-      role: 'user',
-      ts: Date.now(),
-      content: [
-        { type: 'text', text: text || '描述这张图片' },
-        { type: 'image_url', image_url: { url: dataUrl } },
-      ],
-    });
-    sess.trim();
+    const pbuf = img.buf || Buffer.from(img.base64, 'base64');
+    const ext = img.ext && img.ext !== '.bin' ? img.ext : (img.mime === 'image/png' ? '.png' : img.mime === 'image/webp' ? '.webp' : '.jpg');
+    try { fs.writeFileSync(path.join(imagesDir, `img-${Date.now()}${ext}`), pbuf); } catch { /* ignore */ }
+    let saved = null;
+    try { saved = saveUpload(userId, pbuf, `photo-${Date.now()}${ext}`); } catch (e) { console.error('[upload]', e.message); }
+    if (saved) {
+      await tg.sendMessage(chatId, '📁 该文件已放置在工作区，可随时调用\n📄 ' + saved.rel + '（' + fmtBytes(saved.size) + '）\n🗂 发 /workspace 查看 / 取回文件').catch(() => null);
+    }
+    const prompt = text || '描述这张图片；如果图片里有文字，请把文字完整读出来。';
     const typing = startTyping(chatId);
     try {
-      let res = await chatCompletion([{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages], { model, tools: undefined });
-      if (!String(res.choices[0].message.content || '').trim()) {
-        res = await chatCompletion([{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages], { model, tools: undefined, reasoningEffort: 'minimal', maxTokens: 4096 });
+      let content = '';
+      try {
+        const r = await visionRead(pbuf, prompt, { mime: img.mime });
+        content = r.text;
+      } catch (e) {
+        console.error('[vision]', e.message);
+        const ocrText = saved ? await tesseractRead(saved.abs) : '';
+        if (!ocrText) throw e;
+        const res = await chatCompletion([
+          { role: 'system', content: buildSystemPrompt(sess) },
+          { role: 'user', content: `用户上传了一张图片，下面是 OCR 识别出来的文字：\n"""\n${ocrText}\n"""\n用户的问题：${prompt}` },
+        ], { tools: undefined, maxTokens: 4096, reasoningEffort: 'minimal' });
+        content = String(res.choices?.[0]?.message?.content || '').trim() || ocrText;
       }
-      const content = res.choices[0].message.content || '(无回复)';
+      sess.messages.push({ role: 'user', ts: Date.now(), content: '[图片] ' + prompt + (saved ? '（' + saved.rel + '）' : '') });
       sess.messages.push({ role: 'assistant', ts: Date.now(), content });
       sess.save();
       await sendChunks(chatId, content);
-      const used = Math.round((res.usage?.total_tokens || estimateTokens(text + content) + 800) * TOKEN_RATE);
+      const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE);
       spend(userId, used);
-      addUsage(userId, { tokens: used, note: '[图片] ' + text });
+      addUsage(userId, { tokens: used, note: '[图片] ' + prompt });
     } catch (e) {
       console.error('[vision]', e);
-      await sendChunks(chatId, BUSY);
+      await sendChunks(chatId, '❌ 这张图暂时读不出来：' + (e.message || e) + '\n图片已经存在工作区，稍后可以让我再看。');
     } finally { typing.stop(); }
     return;
   }
@@ -1056,7 +1166,7 @@ async function handleMessage(msg) {
 
   // ---------- 普通对话 + 工具循环 ----------
   const sess = getSession(chatId);
-  sess.messages.push({ role: 'user', ts: Date.now(), content: text });
+  sess.messages.push({ role: 'user', ts: Date.now(), content: text + uploadNote });
   sess.trim();
   const typing = startTyping(chatId);
   const ac = new AbortController();

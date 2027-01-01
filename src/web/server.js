@@ -334,7 +334,7 @@ http.createServer(async (req, res) => {
   if (p === '/api/settings' && req.method === 'POST') {
     const b = await readBody(req);
     const patch = {};
-    for (const k of ['llmBase', 'llmKey', 'llmModel', 'systemPrompt', 'creativePrompt', 'dailyTokens']) {
+    for (const k of ['llmBase', 'llmKey', 'llmModel', 'llmVisionModel', 'systemPrompt', 'creativePrompt', 'dailyTokens']) {
       if (k in b) patch[k] = k === 'dailyTokens' ? Number(b[k]) : String(b[k]);
     }
     return json(res, 200, { ok: true, settings: saveSettings(patch) });

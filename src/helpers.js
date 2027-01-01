@@ -27,7 +27,20 @@ export async function tgDownloadFile(tg, fileId) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`下载文件失败 HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
-  const mime = /\.png$/i.test(file.file_path) ? 'image/png'
-    : /\.webp$/i.test(file.file_path) ? 'image/webp' : 'image/jpeg';
-  return { base64: buf.toString('base64'), mime, size: buf.length };
+  const fp = String(file.file_path || '');
+  const ext = (fp.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
+  const MIME = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+    '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav',
+    '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.tgs': 'application/x-tgsticker',
+    '.pdf': 'application/pdf', '.zip': 'application/zip', '.md': 'text/markdown', '.txt': 'text/plain',
+  };
+  return {
+    base64: buf.toString('base64'),
+    buf,
+    mime: MIME[ext] || 'application/octet-stream',
+    size: buf.length,
+    filePath: fp,
+    ext: ext || '.bin',
+  };
 }

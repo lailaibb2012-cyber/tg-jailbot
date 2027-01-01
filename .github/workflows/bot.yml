@@ -37,6 +37,12 @@ jobs:
           DAILY_TOKENS=1000000
           EOT
 
+      - name: Install OCR fallback (tesseract)
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-sim || true
+          tesseract --version | head -n 2 || true
+
       - name: Clone private data repo
         env:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}

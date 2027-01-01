@@ -234,6 +234,7 @@ async function loadSettings() {
   $('s-base').value = s.llmBase || '';
   $('s-key').value = s.llmKey || '';
   $('s-model').value = s.llmModel || '';
+  if ($('s-vision')) $('s-vision').value = s.llmVisionModel || '';
   $('s-daily').value = s.dailyTokens || 1000000;
 }
 async function saveSettings() {
@@ -243,6 +244,7 @@ async function saveSettings() {
       llmBase: $('s-base').value.trim(),
       llmKey: $('s-key').value.trim(),
       llmModel: $('s-model').value.trim(),
+      llmVisionModel: ($('s-vision')?.value || '').trim(),
       dailyTokens: Number($('s-daily').value) || 1000000,
     },
   });

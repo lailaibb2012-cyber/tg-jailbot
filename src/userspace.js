@@ -65,3 +65,64 @@ export function cleanupOldFiles(maxAgeDays = 7) {
   }
   return removed;
 }
+
+// ---------- 工作区文件操作 ----------
+
+// 列出用户工作区所有文件（按修改时间倒序）
+export function listFiles(userId) {
+  const base = dirOf(userId);
+  const out = [];
+  const walk = (d, prefix) => {
+    let items = [];
+    try { items = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of items) {
+      const fp = path.join(d, e.name);
+      const rel = prefix ? prefix + '/' + e.name : e.name;
+      if (e.isDirectory()) walk(fp, rel);
+      else {
+        try {
+          const st = fs.statSync(fp);
+          out.push({ rel, name: e.name, abs: fp, size: st.size, mtime: st.mtimeMs });
+        } catch { /* ignore */ }
+      }
+    }
+  };
+  walk(base, '');
+  out.sort((a, b) => b.mtime - a.mtime);
+  return out;
+}
+
+// 保存上传文件到 <工作区>/uploads/，重名自动加序号
+export function saveUpload(userId, buf, origName = '') {
+  const dir = path.join(dirOf(userId), 'uploads');
+  fs.mkdirSync(dir, { recursive: true });
+  const safe = String(origName || ('file-' + Date.now())).replace(/[^\w.\-\u4e00-\u9fff]/g, '_').slice(0, 80) || ('file-' + Date.now());
+  const ext = path.extname(safe);
+  const stem = safe.slice(0, safe.length - ext.length);
+  let name = safe;
+  let dest = path.join(dir, name);
+  let i = 1;
+  while (fs.existsSync(dest)) { name = `${stem}-${i}${ext}`; dest = path.join(dir, name); i++; }
+  fs.writeFileSync(dest, buf);
+  return { abs: dest, rel: 'uploads/' + name, name, size: buf.length };
+}
+
+// 删除工作区里的一个文件（rel 为相对工作区的路径）
+export function removeFile(userId, rel) {
+  const base = dirOf(userId);
+  const abs = path.resolve(base, String(rel || ''));
+  if (!abs.startsWith(path.resolve(base) + path.sep)) return false;
+  try { fs.unlinkSync(abs); return true; } catch { return false; }
+}
+
+// 清空 uploads 目录
+export function clearUploads(userId) {
+  const dir = path.join(dirOf(userId), 'uploads');
+  let n = 0;
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      try { fs.rmSync(path.join(dir, e.name), { recursive: true, force: true }); n++; } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return n;
+}
