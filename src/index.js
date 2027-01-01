@@ -1528,6 +1528,13 @@ async function main() {
   scheduleRestartNotice();
   startDataSync(30000);
   startHealthMonitor(notifyApiSwitch);
+  try {
+    const { TOOL_PATHS } = await import('./plugins/util.js');
+    const lines = Object.entries(TOOL_PATHS).map(([k, v]) => `${k}: ${v || 'MISSING'}`);
+    lines.push('shell: ' + (await import('./env.js')).SHELL);
+    fs.writeFileSync('data/toolcheck.txt', lines.join('\n') + '\n', 'utf8');
+    console.log('[tools]\n' + lines.join('\n'));
+  } catch (e) { console.error('[tools]', e.message); }
   console.log('[health] 主线路健康检测已开启：每 15 分钟一次');
 
   let offset = 0;
