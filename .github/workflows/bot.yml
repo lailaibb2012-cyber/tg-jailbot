@@ -37,11 +37,33 @@ jobs:
           DAILY_TOKENS=1000000
           EOT
 
-      - name: Install OCR fallback (tesseract)
+      - name: Install toolchain (java, android build-tools, apktool, jadx, ffmpeg, imagemagick, tesseract)
         run: |
           sudo apt-get update -qq || true
-          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-sim || true
-          tesseract --version | head -n 2 || true
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-sim ffmpeg imagemagick python3 python3-pip unzip zip openjdk-17-jdk-headless || true
+          sudo apt-get install -y -qq aapt apksigner zipalign d8 apktool || true
+          mkdir -p tools
+          # apktool：apt 没装成功就用 jar
+          if ! command -v apktool >/dev/null 2>&1; then
+            curl -sSL -o tools/apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar || true
+          else
+            sudo ln -sf "$(command -v apktool)" /usr/local/bin/apktool || true
+          fi
+          # jadx：下载 release 并软链
+          if ! command -v jadx >/dev/null 2>&1; then
+            curl -sSL -o /tmp/jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip || true
+            if [ -s /tmp/jadx.zip ]; then
+              sudo mkdir -p /opt/jadx && sudo unzip -qo /tmp/jadx.zip -d /opt/jadx || true
+              sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx || true
+            fi
+          fi
+          echo "--- tool check ---"
+          for c in java javac keytool aapt apksigner zipalign d8 apktool jadx ffmpeg magick tesseract python3 unzip; do
+            printf "%-10s %s\n" "$c" "$(command -v $c || echo MISSING)"
+          done
+          ls /usr/local/lib/android/sdk/build-tools 2>/dev/null || true
+          ls /usr/local/lib/android/sdk/platforms 2>/dev/null || true
+          ls -la tools || true
 
       - name: Clone private data repo
         env:

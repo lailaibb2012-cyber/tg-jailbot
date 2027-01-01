@@ -3,6 +3,7 @@ import { exec } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { cfg } from './config.js';
+import { SHELL } from './env.js';
 
 let busy = false;
 
@@ -14,7 +15,7 @@ export function syncData(reason = 'timer') {
     busy = true;
     const msg = 'data: ' + new Date().toISOString() + ' (' + reason + ')';
     const cmd = `git -C data add -A && git -C data commit -m "${msg}" >/dev/null 2>&1 || true; git -C data push -q origin HEAD:main 2>/dev/null || true`;
-    exec(cmd, { cwd: cfg.root, shell: '/system/bin/sh', timeout: 30000 }, () => {
+    exec(cmd, { cwd: cfg.root, shell: SHELL, timeout: 30000 }, () => {
       busy = false;
       resolve(true);
     });

@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cfg } from '../config.js';
 import { run, q } from './util.js';
+import { firstExisting, which } from '../env.js';
 
-const PY = '/data/user/0/app.dsh.mobile/files/engine/extensions/python/bin/python3';
-const PIP = '/data/user/0/app.dsh.mobile/files/engine/extensions/python/bin/pip3';
+const PY = firstExisting(['/data/user/0/app.dsh.mobile/files/engine/extensions/python/bin/python3']) || which('python3') || which('python') || 'python3';
+const PIP = firstExisting(['/data/user/0/app.dsh.mobile/files/engine/extensions/python/bin/pip3']) || which('pip3') || which('pip') || 'pip3';
 
 const TOOLS = [
   {

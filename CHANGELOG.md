@@ -1,5 +1,11 @@
 # 猫毛 Bot 更新公告
 
+## v1.8
+修复：
+- 反编译 / 打包 / 媒体 / Python 等工具在服务器上全部不可用（之前写死了手机路径和 /system/bin/sh）
+- 服务器环境自动探测 java、Android build-tools（aapt/apksigner/zipalign/d8）、apktool、jadx、ffmpeg、magick、python3
+- 工作流启动时自动安装整套工具链并打印自检结果
+
 ## v1.7
 新增 / 修复：
 - 备用线路修好：备用 key 不再请求不存在的 claude 模型，自动改用可用模型，切换后能正常回答

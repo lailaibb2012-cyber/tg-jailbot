@@ -1,8 +1,7 @@
 // 辅助函数：直接 shell、Telegram 文件下载
 import { exec } from 'node:child_process';
 import { cfg } from './config.js';
-
-const SHELL = process.env.BOT_SHELL || '/system/bin/sh';
+import { SHELL } from './env.js';
 
 export function runShellDirect(command, timeoutMs = 60000) {
   return new Promise((resolve) => {

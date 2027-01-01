@@ -1,9 +1,10 @@
 // 媒体插件：ffmpeg / ImageMagick
 import { cfg } from '../config.js';
 import { run, q } from './util.js';
+import { firstExisting, which } from '../env.js';
 
-const FFMPEG = '/data/user/0/app.dsh.mobile/files/engine/extensions/ffmpeg/bin/ffmpeg';
-const MAGICK = '/data/user/0/app.dsh.mobile/files/engine/extensions/imagemagick/bin/magick';
+const FFMPEG = firstExisting(['/data/user/0/app.dsh.mobile/files/engine/extensions/ffmpeg/bin/ffmpeg']) || which('ffmpeg') || 'ffmpeg';
+const MAGICK = firstExisting(['/data/user/0/app.dsh.mobile/files/engine/extensions/imagemagick/bin/magick']) || which('magick') || which('convert') || 'magick';
 
 const TOOLS = [
   {

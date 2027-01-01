@@ -7,7 +7,7 @@ import { PLUGIN_TOOLS, runPluginTool } from './plugins/index.js';
 import { resolveAny, withUser, currentUser } from './plugins/util.js';
 import { dirOf } from './userspace.js';
 
-const SHELL = process.env.BOT_SHELL || '/system/bin/sh';
+import { SHELL } from './env.js';
 
 export const CORE_TOOLS = [
   {
