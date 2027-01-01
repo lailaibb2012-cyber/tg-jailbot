@@ -49,7 +49,7 @@ export async function chatCompletion(messages, {
   maxTokens,
   reasoningEffort,
   signal,
-  timeoutMs = 180000,
+  timeoutMs = 90000,
 } = {}) {
   const st = getSettings();
   const base = String(st.llmBase || cfg.llmBase).replace(/\/+$/, '');
@@ -71,9 +71,9 @@ export async function chatCompletion(messages, {
 
   // 最多尝试 3 次：超时 / 网络抖动自动重试，不把长任务直接打断
   let lastErr = null;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     if (signal?.aborted) throw new Error('已停止');
-    const wait = i === 0 ? timeoutMs : Math.min(timeoutMs * (i + 1), 300000);
+    const wait = i === 0 ? timeoutMs : Math.min(timeoutMs + 30000, 120000);
     const r = await attemptCompletion({ url, key, body, timeoutMs: wait, userSignal: signal });
 
     if (r.res && r.res.ok && r.data?.choices?.[0]?.message) return r.data;
@@ -104,7 +104,7 @@ export async function chatCompletion(messages, {
       lastErr = new Error('LLM 请求失败');
     }
     console.warn(`[llm] 第 ${i + 1} 次失败: ${lastErr.message}`);
-    if (i < 2) await new Promise((res) => setTimeout(res, 1500));
+    if (i < 1) await new Promise((res) => setTimeout(res, 1200));
   }
   throw lastErr || new Error('LLM 请求失败');
 }

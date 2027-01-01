@@ -413,9 +413,10 @@ function enqueue(chatId, fn) {
   return next;
 }
 
-async function sendChunks(chatId, text) {
-  for (const part of chunkText(text)) {
-    await tg.sendMessage(chatId, part).catch((e) => console.error('[send]', e.message));
+async function sendChunks(chatId, text, extra = {}) {
+  const parts = chunkText(text);
+  for (let i = 0; i < parts.length; i++) {
+    await tg.sendMessage(chatId, parts[i], i === parts.length - 1 ? extra : {}).catch((e) => console.error('[send]', e.message));
   }
 }
 
@@ -491,23 +492,12 @@ function compactMessages(messages) {
 
 // 包一层重试：超时 / 网络抖动不让整个任务直接挂掉
 async function callModel(messages, opts, ac) {
-  let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await gate.run(
-        () => chatCompletion(messages, { ...opts, signal: ac.signal, timeoutMs: 180000 }),
-        { timeoutMs: 300000 },
-      );
-      if (r.busy) return { busy: true };
-      return { value: r.value };
-    } catch (e) {
-      lastErr = e;
-      if (ac.signal.aborted) throw e;
-      console.warn('[model] 第 ' + (attempt + 1) + ' 次失败：' + e.message);
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 1500));
-    }
-  }
-  throw lastErr;
+  const r = await gate.run(
+    () => chatCompletion(messages, { ...opts, signal: ac.signal, timeoutMs: 90000 }),
+    { timeoutMs: 180000 },
+  );
+  if (r.busy) return { busy: true };
+  return { value: r.value };
 }
 
 async function sendBillingNote(chatId, userId, charged) {
@@ -1413,7 +1403,7 @@ async function handleMessage(msg) {
         reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] },
       });
     } else {
-      await sendChunks(chatId, BUSY + '\n' + em.slice(0, 200));
+      await sendChunks(chatId, '⚠️ 任务未完成：' + em.slice(0, 300) + '\n进度已保留，请点「继续」重试。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } });
     }
   } finally {
     typing.stop();
