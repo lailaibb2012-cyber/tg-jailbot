@@ -965,9 +965,16 @@ async function handleMessage(msg) {
     statusId = sm?.message_id;
   } catch {}
   let usedTokens = 0;
+  let turnCharged = 0;
+  let imageCount = 0;
   let usedTools = false;
   const t0 = Date.now();
   let ok = true;
+  const charge = (tokens) => {
+    if (!tokens) return;
+    const n = Math.round(tokens * TOKEN_RATE);
+    if (n > 0) { spend(userId, n); turnCharged += n; }
+  };
   let answered = false;
   try {
     const st = getSettings();
@@ -998,7 +1005,7 @@ async function handleMessage(msg) {
         return;
       }
       res = gated.value;
-      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; chargeStep(userId, res.usage.total_tokens); }
+      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
       let choice = res.choices[0].message;
       let calls = choice.tool_calls || [];
 
@@ -1008,7 +1015,7 @@ async function handleMessage(msg) {
         const g2 = await gate.run(() => chatCompletion(messages, { model: st.llmModel, tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096, signal: ac.signal, timeoutMs: 60000 }));
         if (g2.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
         res = g2.value;
-        if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; chargeStep(userId, res.usage.total_tokens); }
+        if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
         choice = res.choices[0].message;
         calls = choice.tool_calls || [];
       }
@@ -1036,6 +1043,7 @@ async function handleMessage(msg) {
           } else {
             out = await runTool(fn, args, { tg, chatId, userId });
           }
+          if (fn === 'gen_image' && String(out).startsWith('✅')) imageCount++;
           steps[steps.length - 1] = `第 ${step + 1} 步 · ✅ ${fn} 完成`;
           renderStatus();
           sess.messages.push({ role: 'tool', tool_call_id: tc.id, content: out.slice(0, cfg.toolOutputLimit) });
@@ -1062,7 +1070,7 @@ async function handleMessage(msg) {
       const gs = await gate.run(() => chatCompletion(msgs, { model: st.llmModel, tools: undefined, signal: ac.signal }));
       if (gs.busy) { ok = false; if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，请稍后再发一次。'); return; }
       const res = gs.value;
-      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; chargeStep(userId, res.usage.total_tokens); }
+      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
       const content = String(res.choices[0].message.content || '').trim();
       if (content) {
         sess.messages.push({ role: 'assistant', ts: Date.now(), content });
@@ -1083,9 +1091,17 @@ async function handleMessage(msg) {
     }
 
     if (!usedTokens) usedTokens = estimateTokens(text) + estimateTokens(sess.messages.at(-1)?.content || '');
-    let charge = Math.round(usedTokens * TOKEN_RATE);
-    if (!sess.brief) charge = Math.round(charge * 1.5);
-    const bill = usedTools && charge < 100000 ? 100000 : charge;
+    let baseCharge = Math.round(usedTokens * TOKEN_RATE);
+    if (!sess.brief) baseCharge = Math.round(baseCharge * 1.5);
+    let bill = usedTools && baseCharge < 100000 ? 100000 : baseCharge;
+    if (imageCount > 0) {
+      bill = imageCount * 150000;
+      const diff = bill - turnCharged;
+      if (ok) {
+        if (diff > 0) spend(userId, diff);
+        else if (diff < 0) addTokens(userId, -diff);
+      }
+    }
     if (ok) addUsage(userId, { tokens: bill, note: text });
   } catch (e) {
     if (ac.signal.aborted) {
