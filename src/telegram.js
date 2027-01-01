@@ -50,7 +50,7 @@ export class Telegram {
   getUpdates(offset, timeout = 30) {
     return this.call(
       'getUpdates',
-      { offset, timeout, allowed_updates: ['message', 'edited_message', 'callback_query'] },
+      { offset, timeout, allowed_updates: ['message', 'edited_message', 'callback_query', 'pre_checkout_query'] },
       { timeoutMs: (timeout + 20) * 1000, retries: 1 },
     );
   }

@@ -87,6 +87,7 @@ const MENU_CMDS = [
   { label: '💰 余额', cmd: '/balance' },
   { label: '🎁 兑换码', cmd: '/redeem' },
   { label: '💳 充值余额', cmd: '/recharge' },
+  { label: '💎 购买兑换码', cmd: '/buy' },
   { label: '📊 使用记录', cmd: '/usage' },
   { label: '🗂 我的工作区', cmd: '/workspace' },
   { label: '🔗 邀请好友', cmd: '/invite' },
@@ -133,6 +134,21 @@ fs.mkdirSync(imagesDir, { recursive: true });
 function effectiveModel(st) {
   const m = String(st.llmModel || '');
   return m && !m.startsWith('deepseek-') ? m : cfg.llmModel;
+}
+
+const PACKAGES = [
+  { id: 'm1', title: '月卡 · 1000 万 token', desc: '1000 万 token，约 150 条对话', stars: 100, tokens: 10000000 },
+  { id: 'm3', title: '季卡 · 3000 万 token', desc: '3000 万 token，约 450 条对话', stars: 250, tokens: 30000000 },
+  { id: 'y1', title: '年卡 · 1.2 亿 token', desc: '1.2 亿 token，约 1800 条对话', stars: 800, tokens: 120000000 },
+  { id: 'vip', title: '至尊 · 3 亿 token', desc: '3 亿 token，约 4500 条对话', stars: 1800, tokens: 300000000 },
+];
+
+function buyMenu() {
+  const rows = [];
+  for (let i = 0; i < PACKAGES.length; i += 2) {
+    rows.push(PACKAGES.slice(i, i + 2).map((p) => ({ text: p.title + ' · ' + p.stars + ' ⭐', callback_data: 'buy:' + p.id })));
+  }
+  return rows;
 }
 
 const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
@@ -221,6 +237,20 @@ async function handleCallback(cq) {
     pendingAdminInput.set(userId, 'adj_amount');
     await tg.answerCallbackQuery(cq.id).catch(() => null);
     await tg.sendMessage(chatId, (sign === '+' ? '➕ 要加多少 token？' : '➖ 要减多少 token？') + '（用户 ' + id + '）');
+    return;
+  }
+  if (cq.data?.startsWith('buy:')) {
+    const pkg = PACKAGES.find((p) => p.id === cq.data.slice(4));
+    if (!pkg) return;
+    await tg.call('sendInvoice', {
+      chat_id: chatId,
+      title: pkg.title,
+      description: pkg.desc,
+      payload: 'buy:' + pkg.id + ':' + userId,
+      provider_token: '',
+      currency: 'XTR',
+      prices: [{ label: pkg.title, amount: pkg.stars }],
+    }).catch((e) => console.error('[invoice]', e.message));
     return;
   }
   if (cq.data?.startsWith('adm:')) {
@@ -420,6 +450,24 @@ async function handleMessage(msg) {
 
   const userId = msg.from?.id;
   if (!allowed(userId)) return;
+
+  if (msg.successful_payment) {
+    const sp = msg.successful_payment;
+    const m = String(sp.invoice_payload || '').match(/^buy:([^:]+):(\d+)$/);
+    if (m) {
+      const pkg = PACKAGES.find((p) => p.id === m[1]);
+      if (pkg) {
+        try {
+          const { addCode, randomCode } = await import('./redeem.js');
+          const r = addCode(randomCode(), pkg.tokens, 1, 'token');
+          await tg.sendMessage(chatId, '✅ 支付成功！\n\n兑换码：' + r.code + '\n额度：' + fmt(pkg.tokens) + ' token\n\n发 /redeem ' + r.code + ' 即可兑换，也可以送人。');
+        } catch (e) {
+          await tg.sendMessage(chatId, '✅ 支付成功，但发放兑换码失败，请联系 @Maomaotaiku 处理。');
+        }
+      }
+    }
+    return;
+  }
 
   const user = getUser(userId);
   const text = (msg.text ?? msg.caption ?? '').trim();
@@ -779,6 +827,12 @@ async function handleMessage(msg) {
           return t + ' · ' + fmt(x.tokens) + ' · ' + (x.note || '');
         });
         return sendChunks(chatId, '📊 最近使用记录（共 ' + list.length + ' 条，合计 ' + fmt(total) + ' token）\n\n' + lines.join('\n'));
+      }
+
+      case '/buy': {
+        return tg.sendMessage(chatId, '💎 购买兑换码\n\n选择套餐，用 Telegram Stars 支付后自动发放兑换码：', {
+          reply_markup: { inline_keyboard: buyMenu() },
+        });
       }
 
       case '/recharge': {
@@ -1225,6 +1279,10 @@ async function main() {
       const updates = await tg.getUpdates(offset, 30);
       for (const u of updates) {
         offset = u.update_id + 1;
+        if (u.pre_checkout_query) {
+          tg.call('answerPreCheckoutQuery', { pre_checkout_query_id: u.pre_checkout_query.id, ok: true }).catch(() => null);
+          continue;
+        }
         if (u.callback_query && u.callback_query.data === 'stop') {
           const cq0 = u.callback_query;
           const ac0 = running.get(cq0.message?.chat?.id);
