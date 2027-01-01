@@ -43,7 +43,7 @@ import { getUser, addTokens, allBalances } from '../credits.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, 'public');
 const PORT = Number(process.env.WEB_PORT || 3131);
-const PASSWORD = process.env.WEB_PASSWORD || 'maomao888';
+const PASSWORD = process.env.WEB_PASSWORD || '';
 const TZ = 'Asia/Shanghai';
 const TOKFILE = path.join(cfg.dataDir, 'webtokens.json');
 let tokens = new Set();

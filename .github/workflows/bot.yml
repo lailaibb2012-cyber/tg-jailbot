@@ -30,6 +30,7 @@ jobs:
           LLM_MODEL=${{ vars.LLM_MODEL }}
           ALLOWED_USERS=${{ vars.ALLOWED_USERS }}
           LLM_VISION_MODEL=${{ vars.LLM_VISION_MODEL }}
+          ADMIN_PASSWORD=${{ secrets.ADMIN_PASSWORD }}
           MAX_TOOL_STEPS=200
           MAX_TOKENS=16384
           REASONING_EFFORT=minimal
