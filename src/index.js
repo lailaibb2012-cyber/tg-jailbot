@@ -834,13 +834,13 @@ async function handleMessage(msg) {
       }
 
       case '/buy': {
-        return tg.sendMessage(chatId, '💎 购买兑换码\n\n选择套餐，用 Telegram Stars 支付后自动发放兑换码：', {
+        return tg.sendMessage(chatId, '💎 购买兑换码\n\n选择套餐，用 Telegram Stars 支付后自动发放兑换码：\n\n没有 Telegram Stars 支付方式的，可以用支付宝 / 微信联系 @Maomaotaiku 购买。', {
           reply_markup: { inline_keyboard: buyMenu() },
         });
       }
 
       case '/recharge': {
-        return tg.sendMessage(chatId, '💳 充值余额\n\n联系管理员：@Maomaotaiku\n点下面按钮直接私聊他充值。', {
+        return tg.sendMessage(chatId, '💳 充值余额\n\n联系管理员：@Maomaotaiku\n点下面按钮直接私聊他充值。\n支持支付宝 / 微信，也可以用 Telegram Stars（发 /buy）。', {
           reply_markup: { inline_keyboard: [[{ text: '💬 联系 @Maomaotaiku 充值', url: 'https://t.me/Maomaotaiku' }]] },
         });
       }
