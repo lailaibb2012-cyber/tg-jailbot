@@ -881,6 +881,7 @@ async function handleMessage(msg) {
         ].join('\n'));
 
       case '/sh': {
+        if (!adminMode.has(userId)) return tg.sendMessage(chatId, '⛔ /sh 仅管理员模式可用。请先使用 /admin 并输入管理员密码。');
         if (!arg) return tg.sendMessage(chatId, '用法：/sh <命令>');
         const out = await runShellDirect(arg);
         return sendChunks(chatId, out);
