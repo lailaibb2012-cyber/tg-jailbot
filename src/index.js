@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cfg } from './config.js';
 import { Telegram, chunkText } from './telegram.js';
-import { chatCompletion, listModels, probeLlm } from './llm.js';
-import { startHealthMonitor, checkHealth, healthState, BACKUP_TASK_CAP } from './health.js';
+import { chatCompletion, listModels } from './llm.js';
 import { ALL_TOOLS, runTool } from './tools.js';
 import { buildSystemPrompt, currentPersona } from './persona.js';
 import { Session } from './memory.js';
@@ -163,6 +162,7 @@ function buyMenu() {
 }
 
 const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
+const BACKUP_TASK_CAP = 10000000; // 备用线路下每个任务最多消耗 10,000,000 token
 const TOKEN_RATE = 3;
 const OVERDRAFT = 1000000; // 最多可透支 1,000,000 token // 计费倍率（对外不展示倍率）
 
@@ -1527,7 +1527,6 @@ async function main() {
   try { const n = cleanupOldFiles(7); if (n) console.log('[workspace] 清理过期文件', n, '个'); } catch {}
   scheduleRestartNotice();
   startDataSync(30000);
-  startHealthMonitor(notifyApiSwitch);
   try {
     const { TOOL_PATHS } = await import('./plugins/util.js');
     const lines = Object.entries(TOOL_PATHS).map(([k, v]) => `${k}: ${v || 'MISSING'}`);
@@ -1535,7 +1534,6 @@ async function main() {
     fs.writeFileSync('data/toolcheck.txt', lines.join('\n') + '\n', 'utf8');
     console.log('[tools]\n' + lines.join('\n'));
   } catch (e) { console.error('[tools]', e.message); }
-  console.log('[health] 主线路健康检测已开启：每 15 分钟一次');
 
   let offset = 0;
   for (;;) {
