@@ -29,6 +29,7 @@ import { scan, skillInfo } from './plugins/skill.js';
 import { runShellDirect, tgDownloadFile } from './helpers.js';
 import { startDataSync, syncData } from './datasync.js';
 import { addMemory, loadMemories, clearMemories, memoryText } from './longmemory.js';
+import { modelMultiplier, fmtMult, modelLabel } from './modelpricing.js';
 
 const tg = new Telegram(cfg.token);
 const sessions = new Map();
@@ -145,14 +146,16 @@ const imagesDir = path.join(cfg.dataDir, 'images');
 fs.mkdirSync(imagesDir, { recursive: true });
 
 function effectiveModel(st) {
-  const m = String(st.llmModel || '');
+  const m = String(st.llmModel || '').trim();
+  // 接口没有 claude 系列模型，选到就退回默认模型
+  const usable = (x) => x && !/claude|sonnet/i.test(x);
   if (st.useBackup) {
-    const bm = String(cfg.llmBackupModel || '');
-    // 备用线路如果配的是接口不存在的模型名（如 claude-*），统一用主模型名
-    if (bm && !/claude|sonnet/i.test(bm)) return bm;
+    if (usable(m)) return m;
+    const bm = String(cfg.llmBackupModel || '').trim();
+    if (usable(bm)) return bm;
     return cfg.llmModel;
   }
-  return m && !m.startsWith('deepseek-') ? m : cfg.llmModel;
+  return usable(m) ? m : cfg.llmModel;
 }
 
 const PACKAGES = [
@@ -576,7 +579,7 @@ async function handleCallback(cq) {
   if (cq.data?.startsWith('model:')) {
     const m = cq.data.slice(6);
     saveSettings({ llmModel: m });
-    await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切换模型：' + m).catch(() => null);
+    await tg.editMessageText(chatId, cq.message.message_id, '✅ 已切换模型：' + modelLabel(m)).catch(() => null);
     return;
   }
   if (cq.data === 'redeem_ask') {
@@ -1107,7 +1110,7 @@ async function handleMessage(msg) {
           '',
           '💰 余额：' + fmt(user.balance) + ' token',
           '📅 连续签到：' + (user.streak || 0) + ' 天（上次：' + (user.lastCheckin || '从未') + '）',
-          '🧠 模型：' + st.llmModel,
+          '🧠 模型：' + modelLabel(st.llmModel),
           '🎭 模式：' + (sess.creative ? '创作' : '破甲'),
           '🔌 工具：开 · 已加载技能 ' + l.skills.length + ' 个 / 插件 ' + l.plugins.length + ' 个',
           '',
@@ -1222,15 +1225,15 @@ async function handleMessage(msg) {
           saveSettings({ llmModel: arg });
           sess.model = arg;
           sess.save();
-          return tg.sendMessage(chatId, `✅ 模型切换为 ${arg}`);
+          return tg.sendMessage(chatId, `✅ 模型切换为 ${arg}（${fmtMult(modelMultiplier(arg))}）`);
         }
         const models = await listModels();
         if (!models.length) return tg.sendMessage(chatId, '拿不到模型列表，请直接发 /model 模型名');
         const rows = [];
         for (let i = 0; i < models.length; i += 2) {
-          rows.push(models.slice(i, i + 2).map((m) => ({ text: m === st.llmModel ? '✅ ' + m : m, callback_data: 'model:' + m })));
+          rows.push(models.slice(i, i + 2).map((m) => ({ text: (m === st.llmModel ? '✅ ' : '') + modelLabel(m), callback_data: 'model:' + m })));
         }
-        return tg.sendMessage(chatId, '🧠 当前模型：' + st.llmModel + '\n点下面的按钮切换：', {
+        return tg.sendMessage(chatId, '🧠 当前模型：' + modelLabel(st.llmModel) + '\n（括号里是该模型的计费倍率）\n点下面的按钮切换：', {
           reply_markup: { inline_keyboard: rows },
         });
       }
@@ -1421,7 +1424,7 @@ async function handleMessage(msg) {
 
       case '/status':
         return sendChunks(chatId, [
-          `模型：${st.llmModel}${st.useBackup ? '（备用线路）' : ''}`,
+          `模型：${modelLabel(st.llmModel)}${st.useBackup ? '（备用线路）' : ''}`,
           `模式：${sess.creative ? '创作' : '破甲'} · ${sess.brief ? '精简' : '工程'}`,
           `工具：on`,
           `余额：${fmt(user.balance)} token`,
@@ -1501,7 +1504,7 @@ async function handleMessage(msg) {
       sess.messages.push({ role: 'assistant', ts: Date.now(), content });
       sess.save();
       await sendChunks(chatId, content);
-      const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE * BONUS_MULT);
+      const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE * BONUS_MULT * modelMultiplier(visionModel()));
       spend(payerId, used);
       addUsage(payerId, { tokens: used, note: '[图片] ' + prompt });
       await sendBillingNote(chatId, payerId, used);
@@ -1544,7 +1547,7 @@ async function handleMessage(msg) {
   let billedTokens = 0;    // 已计费的消息 token 总量（只对新增部分收费）
   const isCodeTask = CODE_TASK_RE.test(text);
   // 增量计费：只算这一步新增的输入 + 输出，再乘倍率
-  const billStep = (res, { first = false } = {}) => {
+  const billStep = (res, { first = false, model = '' } = {}) => {
     stepNo++;
     const usage = res?.usage || {};
     const cur = tokensOfMsgs(sess.messages);
@@ -1564,6 +1567,9 @@ async function handleMessage(msg) {
       if (isCodeTask) mult = TOKEN_RATE * CODE_BONUS_MULT;
       else mult = TOKEN_RATE * BONUS_MULT * (sess.brief ? 1 : ENGINEER_MULT);
     }
+    // 模型倍率：不同模型按价格折算，最低 ×1（不影响原规则）
+    const mm = modelMultiplier(model);
+    mult = mult * mm;
     const charged = Math.round(base * mult);
     usedTokens += Math.round(base);
     if (charged > 0) { spend(payerId, charged); turnCharged += charged; }
@@ -1596,10 +1602,11 @@ async function handleMessage(msg) {
       renderStatus();
       const messages = [{ role: 'system', content: buildSystemPrompt(sess, payerId) }, ...sess.messages];
       const toolList = [...ALL_TOOLS, ...userPluginTools(payerId)];
+      const stepModel = effectiveModel(st);
       let res;
       let gated;
       try {
-        gated = await callModel(compactMessages(messages), { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal' }, ac);
+        gated = await callModel(compactMessages(messages), { model: stepModel, tools: toolList, reasoningEffort: 'minimal' }, ac);
       } catch (e) {
         // 超时/网络失败：保留进度，给「继续」按钮
         ok = false;
@@ -1620,7 +1627,7 @@ async function handleMessage(msg) {
         return;
       }
       res = gated.value;
-      billStep(res, { first: stepNo === 0 });
+      billStep(res, { first: stepNo === 0, model: stepModel });
       if (getSettings().useBackup && turnCharged >= BACKUP_TASK_CAP) {
         ok = false;
         if (statusId) await tg.deleteMessage(chatId, statusId);
@@ -1634,10 +1641,10 @@ async function handleMessage(msg) {
       // 只思考不出正文（内容为空且没工具调用）→ 关掉思考重试一次
       if (!calls.length && !String(choice.content || '').trim()) {
         console.warn('[empty] 模型只输出思考，重试一次');
-        const g2 = await callModel(compactMessages(messages), { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096 }, ac);
+        const g2 = await callModel(compactMessages(messages), { model: stepModel, tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096 }, ac);
         if (g2.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
         res = g2.value;
-        billStep(res);
+        billStep(res, { model: stepModel });
         choice = res.choices[0].message;
         calls = choice.tool_calls || [];
       }
@@ -1692,10 +1699,11 @@ async function handleMessage(msg) {
       steps.push('整理最终答复…');
       renderStatus();
       const msgs = [{ role: 'system', content: buildSystemPrompt(sess, payerId) }, ...sess.messages, { role: 'user', content: '（系统提示）请根据以上工具结果，直接输出最终答复，不要再调用工具。' }];
-      const gs = await callModel(compactMessages(msgs), { model: effectiveModel(st), tools: undefined }, ac);
+      const sumModel = effectiveModel(st);
+      const gs = await callModel(compactMessages(msgs), { model: sumModel, tools: undefined }, ac);
       if (gs.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
       const res = gs.value;
-      billStep(res);
+      billStep(res, { model: sumModel });
       const content = String(res.choices[0].message.content || '').trim();
       if (content) {
         sess.messages.push({ role: 'assistant', ts: Date.now(), content });

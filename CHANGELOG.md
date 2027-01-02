@@ -1,5 +1,12 @@
 # 猫毛 Bot 更新公告
 
+## v2.8
+- 模型计费倍率：按「模型价格表汇总.txt」实付价折算（混合价 = 0.7×输入 + 0.3×输出，以 deepseek-v4.1-flash 为 ×1 基准，最低 ×1）
+  - ×1：deepseek-v4.1-flash 系列 / deepseek-flash / deepseek-v4-flash / glm-5.3-flash / glm-5.4 / kimi-k3.1-pro / minimax-m3
+  - ×1.2 deepseek-v4-pro · ×1.6 minimax-m4 · ×1.7 glm-5v-turbo · ×1.9 glm-5.1 · ×2.3 glm-5.3/glm-5-4 · ×2.6 qwen4-max · ×7.2 kimi-k3
+- /model 卡片菜单每个选项后面显示（×倍率），切换提示和 /status 也显示倍率
+- 修复：选 deepseek 系列模型时被强制回落默认模型（现在按所选模型调用）
+
 ## v2.7
 - 永久记忆：/save（保存当前对话或 /save 内容）、/memory 查看、/forget 清空；每次扣费提示后附带 /save 提示
 - 工作区默认容量 1GB → 3GB
