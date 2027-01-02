@@ -171,6 +171,8 @@ const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
 const TOKEN_RATE = 3;            // 基础倍率（每步都乘，保留原价）
 const BONUS_MULT = 2;            // 前 25 步加成（优化后价格 ×2，拉回接近原来的花费）
 const CODE_BONUS_MULT = 15;      // 写代码/做应用前 25 步加成（×3×15=×45，一天签到余额刚好够做 1 个应用）
+const LONG_STEP_SURCHARGE = 500000; // 每满 50 步额外扣 50 万 token
+const LONG_STEP_EVERY = 50;
 const ENGINEER_MULT = 1.5;       // 工程模式（非精简）加成
 const LONG_TASK_STEPS = 25;      // 第 26 步起不再加成，只按基础倍率 ×3
 const CACHE_DISCOUNT = 0.2;      // 缓存命中部分按 0.2x 计费
@@ -669,6 +671,7 @@ async function sendBillingNote(chatId, userId, charged, meta = {}) {
     const tags = [];
     if (meta.steps > LONG_TASK_STEPS) tags.push('第 ' + (LONG_TASK_STEPS + 1) + ' 步起只 ×' + TOKEN_RATE);
     if (meta.codeTask) tags.push('代码/应用任务 ×' + (TOKEN_RATE * CODE_BONUS_MULT));
+    if (meta.steps >= LONG_STEP_EVERY) tags.push('每满 ' + LONG_STEP_EVERY + ' 步额外 ' + fmt(LONG_STEP_SURCHARGE));
     detail = '\n   共 ' + meta.steps + ' 步' + (tags.length ? ' · ' + tags.join(' · ') : '');
   }
   await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token' + detail + '\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
@@ -1130,7 +1133,7 @@ async function handleMessage(msg) {
           '发图片会直接读图：图片文字用 OCR，画面内容用视觉模型。',
           '',
           '💡 计费：只算每步新增内容（不再重复收历史）。',
-          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务前 25 步 ×3×15，第 26 步起只 ×3；生图 15 万/张。',
+          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务前 25 步 ×3×15，第 26 步起只 ×3；每满 50 步额外扣 50 万；生图 15 万/张。',
         ].join('\n'));
       }
 
@@ -1503,6 +1506,11 @@ async function handleMessage(msg) {
     const charged = Math.round(base * mult);
     usedTokens += Math.round(base);
     if (charged > 0) { spend(payerId, charged); turnCharged += charged; }
+    // 每满 50 步，额外固定扣 50 万 token
+    if (stepNo > 0 && stepNo % LONG_STEP_EVERY === 0) {
+      spend(payerId, LONG_STEP_SURCHARGE);
+      turnCharged += LONG_STEP_SURCHARGE;
+    }
     return { base: Math.round(base), mult, charged };
   };
   try {

@@ -1,5 +1,9 @@
 # 猫毛 Bot 更新公告
 
+## v2.6
+计费：
+- 正常计费不变，新增「每满 50 步额外扣 50 万 token」（第 50、100、150… 步各扣一次）
+
 ## v2.5
 群管理：
 - 侦测到机器人被设为群管理员后，自动为该群设置专属指令菜单（/groupmenu /ask /bind /bindgroup /redeem /groupinfo /unbind /lockgroup /unlockgroup）
