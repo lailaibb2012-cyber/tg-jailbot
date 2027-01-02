@@ -19,3 +19,18 @@ export function addGroup(chatId, title = '') {
   return db.groups;
 }
 export function listGroups() { reload(); return db.groups; }
+
+export function getGroup(chatId) {
+  reload();
+  return db.groups.find((g) => g.id === String(chatId)) || null;
+}
+
+export function setGroupFields(chatId, fields = {}) {
+  reload();
+  const id = String(chatId);
+  let g = db.groups.find((x) => x.id === id);
+  if (!g) { g = { id, title: '', ts: Date.now() }; db.groups.push(g); }
+  Object.assign(g, fields, { updatedAt: Date.now() });
+  save();
+  return g;
+}

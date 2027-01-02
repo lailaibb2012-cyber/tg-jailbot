@@ -20,7 +20,7 @@ import { visionRead, ocrImage, tesseractRead, visionModel } from './ocr.js';
 import * as gate from './gate.js';
 import { migrateIfNeeded } from './migrate.js';
 import { importPending } from './pendingcodes.js';
-import { addGroup, listGroups } from './groups.js';
+import { addGroup, listGroups, getGroup, setGroupFields } from './groups.js';
 import { getSettings, saveSettings } from './settings.js';
 import { recordTurn } from './metrics.js';
 import { extractAndSendFiles } from './files.js';
@@ -36,6 +36,7 @@ const pendingRedeem = new Set();
 const pendingUpload = new Map(); // userId -> 'skill' | 'plugin'
 const wsSnaps = new Map(); // messageId -> [rel,...] 工作区列表快照
 const pendingPrivate = new Set();
+const pendingGroupAsk = new Map(); // chatId -> { userId, ts } 群里点了「请你说话」的人
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_FILE = 'data/adminmode.json';
 let adminMode = new Set();
@@ -165,6 +166,7 @@ function buyMenu() {
 const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
 const TOKEN_RATE = 3;            // 基础倍率（每步都乘，保留原价）
 const BONUS_MULT = 2;            // 前 25 步加成（优化后价格 ×2，拉回接近原来的花费）
+const CODE_BONUS_MULT = 6;       // 写代码/做应用前 25 步加成（×3×6=×18，一天余额约能做 2-3 个应用）
 const ENGINEER_MULT = 1.5;       // 工程模式（非精简）加成
 const LONG_TASK_STEPS = 25;      // 第 26 步起不再加成，只按基础倍率 ×3
 const CACHE_DISCOUNT = 0.2;      // 缓存命中部分按 0.2x 计费
@@ -520,7 +522,7 @@ async function sendBillingNote(chatId, userId, charged, meta = {}) {
   if (meta.steps) {
     const tags = [];
     if (meta.steps > LONG_TASK_STEPS) tags.push('第 ' + (LONG_TASK_STEPS + 1) + ' 步起只 ×' + TOKEN_RATE);
-    if (meta.codeTask) tags.push('代码/应用任务仅 ×' + TOKEN_RATE);
+    if (meta.codeTask) tags.push('代码/应用任务 ×' + (TOKEN_RATE * CODE_BONUS_MULT));
     detail = '\n   共 ' + meta.steps + ' 步' + (tags.length ? ' · ' + tags.join(' · ') : '');
   }
   await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token' + detail + '\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
@@ -713,7 +715,8 @@ async function handleMessage(msg) {
     return;
   }
 
-  const user = getUser(userId);
+  const payerId = msg.__payerId || userId;
+  const user = getUser(payerId);
   const text = (msg.text ?? msg.caption ?? '').trim();
   if (text && !text.startsWith('/') && takeConsumed(chatId, text)) return;
 
@@ -800,8 +803,8 @@ async function handleMessage(msg) {
     }
   }
 
-  // ---------- 群组：指令禁用，仅管理员可发言 ----------
-  if (isGroup) {
+  // ---------- 群组：平时不触发，只有指令才能和机器人说话 ----------
+  if (isGroup && !msg.__groupAsk) {
     if (/^\/(私|pm|secret)(@\w+)?$/i.test(text)) {
       pendingPrivate.add(userId);
       return tg.sendMessage(chatId, '🤫 好，你下一条消息我会私信回复（仅你可见）。').catch(() => null);
@@ -811,11 +814,65 @@ async function handleMessage(msg) {
       tg.sendMessage(chatId, '🤫 已私信回复你').catch(() => null);
       return handleMessage({ chat: { id: userId, type: 'private' }, from: msg.from, text });
     }
-    if (text === '/lockgroup' && (cfg.adminUsers.includes(userId) || !cfg.allowedUsers.length)) {
-      await tg.setChatPermissions(chatId, { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }).catch(() => null);
-      return tg.sendMessage(chatId, '🔒 已设置为仅管理员可发言。').catch(() => null);
+    if (text.startsWith('/')) {
+      const cmdRaw = text.split(/\s+/)[0];
+      const gcmd = cmdRaw.split('@')[0].toLowerCase();
+      const garg = text.slice(cmdRaw.length).trim();
+      const gi = getGroup(chatId) || {};
+      const gPayer = gi.groupMode ? ('g:' + chatId) : (gi.payerId ? String(gi.payerId) : null);
+      const boundText = gi.groupMode
+        ? ('群组余额 ' + fmt(getUser('g:' + chatId).balance) + ' token')
+        : (gi.payerId ? ('个人帐号 ' + gi.payerId + ' · 余额 ' + fmt(getUser(gi.payerId).balance) + ' token') : '未绑定');
+
+      if (gcmd === '/bind' || gcmd === '/绑定') {
+        const target = garg.replace(/[^0-9]/g, '');
+        const id = target || String(userId);
+        if (target && target !== String(userId) && !cfg.adminUsers.includes(userId)) {
+          return tg.sendMessage(chatId, '⚠️ 只能绑定自己的帐号（直接发 /bind），或由管理员发 /bind 用户ID。');
+        }
+        setGroupFields(chatId, { payerId: id, groupMode: false, boundBy: String(userId) });
+        return tg.sendMessage(chatId, '✅ 已绑定个人帐号：' + id + '\n本群和机器人说话将扣除该帐号 token。');
+      }
+      if (gcmd === '/bindgroup' || gcmd === '/绑定群组') {
+        setGroupFields(chatId, { groupMode: true, payerId: null, boundBy: String(userId) });
+        return tg.sendMessage(chatId, '✅ 已绑定本群余额。\n群组没有签到，用 /redeem 兑换码 给群组充 token。\n说话：先发 /ask 再发内容。');
+      }
+      if (gcmd === '/unbind' || gcmd === '/解绑') {
+        setGroupFields(chatId, { groupMode: false, payerId: null });
+        return tg.sendMessage(chatId, '✅ 已解除本群绑定。');
+      }
+      if (gcmd === '/groupinfo' || gcmd === '/绑定信息') {
+        return tg.sendMessage(chatId, '📌 本群绑定：' + boundText + '\n\n/bind — 绑定自己的帐号\n/bind 用户ID — 管理员绑定他人\n/bindgroup — 绑定群组余额\n/redeem 兑换码 — 给绑定帐号或群组充值\n/ask — 和机器人说话');
+      }
+      if (gcmd === '/redeem' || gcmd === '/兑换') {
+        if (!garg) return tg.sendMessage(chatId, '用法：/redeem 兑换码');
+        const target = gPayer || ('g:' + chatId);
+        if (!gPayer) setGroupFields(chatId, { groupMode: true, boundBy: String(userId) });
+        return doRedeem(chatId, target, garg);
+      }
+      if (gcmd === '/ask' || gcmd === '/说' || gcmd === '/talk' || gcmd === '/chat') {
+        if (!gPayer) {
+          return tg.sendMessage(chatId, '⚠️ 本群还没绑定帐号，先发：\n/bind — 绑定自己的帐号\n/bindgroup — 绑定群组余额（用 /redeem 充值）');
+        }
+        pendingGroupAsk.set(String(chatId), { userId: String(userId), ts: Date.now() });
+        return tg.sendMessage(chatId, '🎙 请你说话（下一条消息会发给机器人）');
+      }
+      if (gcmd === '/lockgroup' && (cfg.adminUsers.includes(userId) || !cfg.allowedUsers.length)) {
+        await tg.setChatPermissions(chatId, { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }).catch(() => null);
+        return tg.sendMessage(chatId, '🔒 已设置为仅管理员可发言。').catch(() => null);
+      }
+      return; // 其它指令在群里不处理
     }
-    return; // GROUP_NO_CMD
+    // 非指令：只有「请你说话」的那个人能触发机器人，其他群聊一律忽略
+    const ask = pendingGroupAsk.get(String(chatId));
+    if (ask && String(ask.userId) === String(userId) && text) {
+      pendingGroupAsk.delete(String(chatId));
+      const gi = getGroup(chatId) || {};
+      const gPayer = gi.groupMode ? ('g:' + chatId) : (gi.payerId ? String(gi.payerId) : null);
+      if (!gPayer) return tg.sendMessage(chatId, '⚠️ 本群还没绑定帐号，先发 /bind 或 /bindgroup');
+      return handleMessage({ ...msg, __groupAsk: true, __payerId: gPayer });
+    }
+    return; // 普通群聊：不触发机器人
   }
 
   // ---------- 命令 ----------
@@ -904,7 +961,7 @@ async function handleMessage(msg) {
           '发图片会直接读图：图片文字用 OCR，画面内容用视觉模型。',
           '',
           '💡 计费：只算每步新增内容（不再重复收历史）。',
-          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务全程只 ×3；生图 15 万/张。',
+          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务前 25 步 ×3×6，第 26 步起只 ×3；生图 15 万/张。',
         ].join('\n'));
       }
 
@@ -1212,9 +1269,9 @@ async function handleMessage(msg) {
       sess.save();
       await sendChunks(chatId, content);
       const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE * BONUS_MULT);
-      spend(userId, used);
-      addUsage(userId, { tokens: used, note: '[图片] ' + prompt });
-      await sendBillingNote(chatId, userId, used);
+      spend(payerId, used);
+      addUsage(payerId, { tokens: used, note: '[图片] ' + prompt });
+      await sendBillingNote(chatId, payerId, used);
     } catch (e) {
       console.error('[vision]', e);
       await sendChunks(chatId, '❌ 这张图暂时读不出来：' + (e.message || e) + '\n图片已经存在工作区，稍后可以让我再看。');
@@ -1270,19 +1327,20 @@ async function handleMessage(msg) {
     billedTokens = cur;
     base += Number(usage.completion_tokens) || 0;
     let mult = TOKEN_RATE;
-    if (stepNo <= LONG_TASK_STEPS && !isCodeTask) {
-      mult = TOKEN_RATE * BONUS_MULT * (sess.brief ? 1 : ENGINEER_MULT);
+    if (stepNo <= LONG_TASK_STEPS) {
+      if (isCodeTask) mult = TOKEN_RATE * CODE_BONUS_MULT;
+      else mult = TOKEN_RATE * BONUS_MULT * (sess.brief ? 1 : ENGINEER_MULT);
     }
     const charged = Math.round(base * mult);
     usedTokens += Math.round(base);
-    if (charged > 0) { spend(userId, charged); turnCharged += charged; }
+    if (charged > 0) { spend(payerId, charged); turnCharged += charged; }
     return { base: Math.round(base), mult, charged };
   };
   try {
     const st = getSettings();
     for (let step = 0; step < cfg.maxSteps; step++) {
       if (ac.signal.aborted) { ok = false; return; }
-      if (getUser(userId).balance <= -OVERDRAFT) {
+      if (getUser(payerId).balance <= -OVERDRAFT) {
         ok = false;
         if (statusId) await tg.deleteMessage(chatId, statusId);
         await sendChunks(chatId, '💰 余额不足（已透支超过 ' + fmt(OVERDRAFT) + ' token），已停止。\n请 /checkin 签到，或发 /buy 用 Stars 购买兑换码，也可以 /recharge 充值。');
@@ -1297,7 +1355,7 @@ async function handleMessage(msg) {
       steps.push(`第 ${step + 1} 步 · 思考中…`);
       renderStatus();
       const messages = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages];
-      const toolList = [...ALL_TOOLS, ...userPluginTools(userId)];
+      const toolList = [...ALL_TOOLS, ...userPluginTools(payerId)];
       let res;
       let gated;
       try {
@@ -1365,10 +1423,10 @@ async function handleMessage(msg) {
           renderStatus();
           let out;
           if (fn.startsWith('plugin__')) {
-            const p = getLoads(userId).plugins.find((x) => 'plugin__' + x.name === fn);
+            const p = getLoads(payerId).plugins.find((x) => 'plugin__' + x.name === fn);
             out = p ? await runShellDirect(p.command) : '插件不存在';
           } else {
-            out = await runTool(fn, args, { tg, chatId, userId });
+            out = await runTool(fn, args, { tg, chatId, userId: payerId });
           }
           if (fn === 'gen_image' && String(out).startsWith('✅')) imageCount++;
           steps[steps.length - 1] = `第 ${step + 1} 步 · ✅ ${fn} 完成`;
@@ -1423,10 +1481,10 @@ async function handleMessage(msg) {
     if (bill > TASK_CAP) bill = TASK_CAP;
     if (ok) {
       const diff = bill - turnCharged;
-      if (diff > 0) spend(userId, diff);
-      else if (diff < 0) addTokens(userId, -diff);
-      addUsage(userId, { tokens: bill, note: text });
-      await sendBillingNote(chatId, userId, bill, { steps: stepNo, codeTask: isCodeTask });
+      if (diff > 0) spend(payerId, diff);
+      else if (diff < 0) addTokens(payerId, -diff);
+      addUsage(payerId, { tokens: bill, note: text });
+      await sendBillingNote(chatId, payerId, bill, { steps: stepNo, codeTask: isCodeTask });
     }
   } catch (e) {
     if (ac.signal.aborted) {
@@ -1665,7 +1723,8 @@ async function main() {
         const msg = u.message || u.edited_message;
         if (!msg) continue;
         const mt = (msg.text ?? msg.caption ?? '').trim();
-        if (running.has(msg.chat.id) && mt && !mt.startsWith('/')) {
+        const isGroupMsg = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
+        if (!isGroupMsg && running.has(msg.chat.id) && mt && !mt.startsWith('/')) {
           addPending(msg.chat.id, mt);
           tg.sendMessage(msg.chat.id, '⏳ 处理中… 新要求已记下，当前这一步完成后会一起处理。').catch(() => null);
         }
