@@ -37,6 +37,10 @@ const pendingUpload = new Map(); // userId -> 'skill' | 'plugin'
 const wsSnaps = new Map(); // messageId -> [rel,...] 工作区列表快照
 const pendingPrivate = new Set();
 const pendingGroupAsk = new Map(); // chatId -> { userId, ts } 群里点了「请你说话」的人
+const pendingGroupAnnounce = new Map(); // chatId -> { userId, ts } 等待管理员发群公告
+const botAdminCache = new Map(); // chatId -> { ok, ts } 机器人是否群管理员
+const adminMenuSet = new Set();  // 已设置群管理指令菜单的群
+let botId = 0;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_FILE = 'data/adminmode.json';
 let adminMode = new Set();
@@ -166,7 +170,7 @@ function buyMenu() {
 const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
 const TOKEN_RATE = 3;            // 基础倍率（每步都乘，保留原价）
 const BONUS_MULT = 2;            // 前 25 步加成（优化后价格 ×2，拉回接近原来的花费）
-const CODE_BONUS_MULT = 6;       // 写代码/做应用前 25 步加成（×3×6=×18，一天余额约能做 2-3 个应用）
+const CODE_BONUS_MULT = 15;      // 写代码/做应用前 25 步加成（×3×15=×45，一天签到余额刚好够做 1 个应用）
 const ENGINEER_MULT = 1.5;       // 工程模式（非精简）加成
 const LONG_TASK_STEPS = 25;      // 第 26 步起不再加成，只按基础倍率 ×3
 const CACHE_DISCOUNT = 0.2;      // 缓存命中部分按 0.2x 计费
@@ -196,6 +200,82 @@ async function notifyApiSwitch(text) {
   const users = allBalances();
   for (const u of users) await tg.sendMessage(u.id, text).catch(() => null);
   for (const g of listGroups()) await tg.sendMessage(g.id, text).catch(() => null);
+}
+
+// ---------- 群管理员检测 / 群管理卡片 ----------
+async function botIsGroupAdmin(chatId) {
+  const key = String(chatId);
+  const c = botAdminCache.get(key);
+  if (c && Date.now() - c.ts < 60000) return c.ok;
+  let ok = false;
+  try {
+    const m = await tg.getChatMember(chatId, botId);
+    ok = m && (m.status === 'administrator' || m.status === 'creator');
+  } catch { ok = false; }
+  botAdminCache.set(key, { ok, ts: Date.now() });
+  if (botAdminCache.size > 300) botAdminCache.delete(botAdminCache.keys().next().value);
+  return ok;
+}
+
+const GROUP_ADMIN_CMDS = [
+  { command: 'groupmenu', description: '打开群管理卡片菜单' },
+  { command: 'ask', description: '和机器人说话（/ask 你的问题）' },
+  { command: 'bind', description: '绑定个人帐号（扣该帐号 token）' },
+  { command: 'bindgroup', description: '绑定群组余额（用兑换码充值）' },
+  { command: 'redeem', description: '给群组或绑定帐号充 token' },
+  { command: 'groupinfo', description: '查看本群绑定和余额' },
+  { command: 'unbind', description: '解除本群绑定' },
+  { command: 'lockgroup', description: '设为仅管理员可发言' },
+  { command: 'unlockgroup', description: '解除仅管理员可发言' },
+];
+
+async function ensureGroupAdminMenu(chatId) {
+  const key = String(chatId);
+  if (adminMenuSet.has(key)) return true;
+  const ok = await botIsGroupAdmin(chatId);
+  if (!ok) return false;
+  await tg.setMyCommands(GROUP_ADMIN_CMDS, { scope: { type: 'chat', chat_id: chatId } });
+  adminMenuSet.add(key);
+  return true;
+}
+
+function groupBoundText(chatId) {
+  const gi = getGroup(chatId) || {};
+  if (gi.groupMode) return '群组余额 ' + fmt(getUser('g:' + chatId).balance) + ' token';
+  if (gi.payerId) return '个人帐号 ' + gi.payerId + ' · 余额 ' + fmt(getUser(gi.payerId).balance) + ' token';
+  return '未绑定';
+}
+
+function groupMenuView(chatId, botAdmin) {
+  const txt = [
+    '🛡 群管理卡片',
+    '本群绑定：' + groupBoundText(chatId),
+    '机器人权限：' + (botAdmin ? '管理员 ✅（管理功能可用）' : '普通成员（给它管理员权限后解锁禁言/公告）'),
+    '',
+    '点按钮直接操作；也可以发指令：',
+    '/ask 你的问题 · /bind · /bindgroup · /redeem 码 · /groupinfo · /unbind',
+  ].join('\n');
+  const rows = [
+    [{ text: '🎙 和机器人说话', callback_data: 'gm:ask' }, { text: '📌 绑定信息', callback_data: 'gm:info' }],
+    [{ text: '🔗 绑定我', callback_data: 'gm:bind' }, { text: '👥 绑定群组', callback_data: 'gm:bindgroup' }],
+    [{ text: '🔒 禁言全群', callback_data: 'gm:lock' }, { text: '🔓 解除禁言', callback_data: 'gm:unlock' }],
+    [{ text: '📢 发群公告', callback_data: 'gm:announce' }, { text: '🧹 清空记忆', callback_data: 'gm:new' }],
+    [{ text: '💰 群余额', callback_data: 'gm:bal' }, { text: '🔄 刷新', callback_data: 'gm:refresh' }],
+  ];
+  return { txt, rows };
+}
+
+async function sendGroupMenu(chatId) {
+  const botAdmin = await botIsGroupAdmin(chatId);
+  const v = groupMenuView(chatId, botAdmin);
+  return tg.sendMessage(chatId, v.txt, { reply_markup: { inline_keyboard: v.rows } }).catch(() => null);
+}
+
+async function isGroupAdmin(chatId, userId) {
+  try {
+    const m = await tg.getChatMember(chatId, userId);
+    return !!(m && (m.status === 'administrator' || m.status === 'creator'));
+  } catch { return false; }
 }
 
 async function handleCallback(cq) {
@@ -338,6 +418,72 @@ async function handleCallback(cq) {
     if (act === 'promo') {
       await sendPromo();
       await tg.editMessageText(chatId, cq.message.message_id, '📢 已向 ' + listGroups().length + ' 个群发送宣传文案', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      return;
+    }
+    return;
+  }
+  if (cq.data?.startsWith('gm:')) {
+    const op = cq.data.slice(3);
+    const chatType = cq.message?.chat?.type;
+    if (chatType !== 'group' && chatType !== 'supergroup') return;
+    const botAdmin = await botIsGroupAdmin(chatId);
+    const userAdmin = await isGroupAdmin(chatId, userId);
+    if (op === 'refresh') {
+      const v = groupMenuView(chatId, botAdmin);
+      await tg.editMessageText(chatId, cq.message.message_id, v.txt, { reply_markup: { inline_keyboard: v.rows } });
+      return;
+    }
+    if (op === 'ask') {
+      pendingGroupAsk.set(String(chatId), { userId: String(userId), ts: Date.now() });
+      await tg.sendMessage(chatId, '🎙 请你说话\n\n① 直接回复这条消息说出你的问题\n② 或者发：/ask 你的问题');
+      return;
+    }
+    if (op === 'info') {
+      let count = 0;
+      try { count = await tg.getChatMemberCount(chatId); } catch {}
+      await tg.sendMessage(chatId, '📌 群信息\n群 ID：' + chatId + '\n成员：' + count + ' 人\n绑定：' + groupBoundText(chatId) + '\n机器人管理员：' + (botAdmin ? '是 ✅' : '否'));
+      return;
+    }
+    if (op === 'bind') {
+      setGroupFields(chatId, { payerId: String(userId), groupMode: false, boundBy: String(userId) });
+      await tg.sendMessage(chatId, '✅ 已绑定个人帐号：' + userId + '\n本群和机器人说话将扣除该帐号 token。');
+      return;
+    }
+    if (op === 'bindgroup') {
+      setGroupFields(chatId, { groupMode: true, payerId: null, boundBy: String(userId) });
+      await tg.sendMessage(chatId, '✅ 已绑定本群余额。\n群组没有签到，用 /redeem 兑换码 给群组充 token。');
+      return;
+    }
+    if (op === 'unbind') {
+      setGroupFields(chatId, { groupMode: false, payerId: null });
+      await tg.sendMessage(chatId, '✅ 已解除本群绑定。');
+      return;
+    }
+    if (op === 'bal') {
+      await tg.sendMessage(chatId, '💰 本群绑定：' + groupBoundText(chatId));
+      return;
+    }
+    if (op === 'new') {
+      getSession(chatId).reset();
+      await tg.sendMessage(chatId, '🧹 已清空本群记忆。');
+      return;
+    }
+    if (op === 'lock' || op === 'unlock') {
+      if (!userAdmin) { await tg.sendMessage(chatId, '⛔ 只有群管理员可以操作。'); return; }
+      if (!botAdmin) { await tg.sendMessage(chatId, '⚠️ 我需要群管理员权限才能禁言/解除禁言。'); return; }
+      if (op === 'lock') {
+        await tg.setChatPermissions(chatId, { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }).catch(() => null);
+        await tg.sendMessage(chatId, '🔒 已设置为仅管理员可发言。');
+      } else {
+        await tg.setChatPermissions(chatId, { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true }).catch(() => null);
+        await tg.sendMessage(chatId, '🔓 已解除禁言，所有成员可以发言。');
+      }
+      return;
+    }
+    if (op === 'announce') {
+      if (!userAdmin) { await tg.sendMessage(chatId, '⛔ 只有群管理员可以发群公告。'); return; }
+      pendingGroupAnnounce.set(String(chatId), { userId: String(userId), ts: Date.now() });
+      await tg.sendMessage(chatId, '📢 请发送公告内容（下一条消息会作为群公告发出）。');
       return;
     }
     return;
@@ -692,6 +838,7 @@ async function handleMessage(msg) {
   if (isGroup) {
     isNewGroup = !listGroups().some((g) => g.id === String(chatId));
     addGroup(chatId, msg.chat.title || '');
+    ensureGroupAdminMenu(chatId).catch(() => {});
   }
 
   const userId = msg.from?.id;
@@ -850,6 +997,14 @@ async function handleMessage(msg) {
         if (!gPayer) setGroupFields(chatId, { groupMode: true, boundBy: String(userId) });
         return doRedeem(chatId, target, garg);
       }
+      if (gcmd === '/groupmenu' || gcmd === '/管理' || gcmd === '/群管理' || gcmd === '/menu') {
+        return sendGroupMenu(chatId);
+      }
+      if (gcmd === '/unlockgroup') {
+        if (!(await isGroupAdmin(chatId, userId))) return tg.sendMessage(chatId, '⛔ 只有群管理员可以操作。');
+        await tg.setChatPermissions(chatId, { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true }).catch(() => null);
+        return tg.sendMessage(chatId, '🔓 已解除禁言，所有成员可以发言。');
+      }
       if (gcmd === '/ask' || gcmd === '/说' || gcmd === '/talk' || gcmd === '/chat') {
         if (!gPayer) {
           return tg.sendMessage(chatId, '⚠️ 本群还没绑定帐号，先发：\n/bind — 绑定自己的帐号\n/bindgroup — 绑定群组余额（用 /redeem 充值）');
@@ -861,11 +1016,19 @@ async function handleMessage(msg) {
         pendingGroupAsk.set(String(chatId), { userId: String(userId), ts: Date.now() });
         return tg.sendMessage(chatId, '🎙 请你说话\n\n① 直接回复这条消息说出你的问题\n② 或者发：/ask 你的问题\n\n（机器人没关 privacy 模式时，普通群聊消息收不到）');
       }
-      if (gcmd === '/lockgroup' && (cfg.adminUsers.includes(userId) || !cfg.allowedUsers.length)) {
+      if (gcmd === '/lockgroup' && ((await isGroupAdmin(chatId, userId)) || cfg.adminUsers.includes(userId))) {
         await tg.setChatPermissions(chatId, { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }).catch(() => null);
         return tg.sendMessage(chatId, '🔒 已设置为仅管理员可发言。').catch(() => null);
       }
       return; // 其它指令在群里不处理
+    }
+    // 管理员发群公告
+    const ann = pendingGroupAnnounce.get(String(chatId));
+    if (ann && String(ann.userId) === String(userId) && text && Date.now() - ann.ts < 10 * 60 * 1000) {
+      pendingGroupAnnounce.delete(String(chatId));
+      await tg.sendMessage(chatId, '📢 群公告\n\n' + text).catch(() => null);
+      if (await botIsGroupAdmin(chatId)) await tg.deleteMessage(chatId, msg.message_id).catch(() => null);
+      return;
     }
     // 非指令：只有「请你说话」的那个人能触发机器人，其他群聊一律忽略
     const ask = pendingGroupAsk.get(String(chatId));
@@ -967,7 +1130,7 @@ async function handleMessage(msg) {
           '发图片会直接读图：图片文字用 OCR，画面内容用视觉模型。',
           '',
           '💡 计费：只算每步新增内容（不再重复收历史）。',
-          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务前 25 步 ×3×6，第 26 步起只 ×3；生图 15 万/张。',
+          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务前 25 步 ×3×15，第 26 步起只 ×3；生图 15 万/张。',
         ].join('\n'));
       }
 
@@ -1667,6 +1830,7 @@ async function main() {
     process.exit(1);
   }
   const me = await tg.getMe();
+  botId = me.id;
   console.log(`✅ Bot 已启动: @${me.username} (${me.id})`);
   await tg.setMyCommands([
     { command: 'start', description: '主菜单 / 余额' },
@@ -1726,6 +1890,23 @@ async function main() {
       const updates = await tg.getUpdates(offset, 30);
       for (const u of updates) {
         offset = u.update_id + 1;
+        if (u.my_chat_member) {
+          const mcm = u.my_chat_member;
+          const cid = mcm.chat?.id;
+          if (cid && (mcm.chat.type === 'group' || mcm.chat.type === 'supergroup')) {
+            addGroup(cid, mcm.chat.title || '');
+            botAdminCache.delete(String(cid));
+            const st = mcm.new_chat_member?.status;
+            if (st === 'administrator' || st === 'creator') {
+              adminMenuSet.delete(String(cid));
+              enqueue(cid, async () => {
+                const ok = await ensureGroupAdminMenu(cid);
+                if (ok) await sendGroupMenu(cid);
+              });
+            }
+          }
+          continue;
+        }
         if (u.pre_checkout_query) {
           tg.call('answerPreCheckoutQuery', { pre_checkout_query_id: u.pre_checkout_query.id, ok: true }).catch(() => null);
           continue;

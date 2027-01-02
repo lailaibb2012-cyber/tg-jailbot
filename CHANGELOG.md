@@ -1,5 +1,13 @@
 # 猫毛 Bot 更新公告
 
+## v2.5
+群管理：
+- 侦测到机器人被设为群管理员后，自动为该群设置专属指令菜单（/groupmenu /ask /bind /bindgroup /redeem /groupinfo /unbind /lockgroup /unlockgroup）
+- 发 /groupmenu 打开群管理卡片：说话、绑定信息、绑定我、绑定群组、禁言全群、解除禁言、发群公告、清空记忆、群余额、刷新
+- 被设为管理员时自动发一张管理卡片
+计费：
+- 写代码/做应用前 25 步 ×3×15（×45），第 26 步起只 ×3 —— 一天签到余额刚好够做 1 个应用
+
 ## v2.4
 群组修复 / 优化：
 - 群组指令菜单（群里输入 / 显示：/ask /bind /bindgroup /redeem /groupinfo /unbind）

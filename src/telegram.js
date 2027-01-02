@@ -50,7 +50,7 @@ export class Telegram {
   getUpdates(offset, timeout = 30) {
     return this.call(
       'getUpdates',
-      { offset, timeout, allowed_updates: ['message', 'edited_message', 'callback_query', 'pre_checkout_query'] },
+      { offset, timeout, allowed_updates: ['message', 'edited_message', 'callback_query', 'pre_checkout_query', 'my_chat_member'] },
       { timeoutMs: (timeout + 20) * 1000, retries: 1 },
     );
   }
@@ -116,6 +116,18 @@ export class Telegram {
   }
 
   getMe() { return this.call('getMe'); }
+
+  getChatMember(chatId, userId) {
+    return this.call('getChatMember', { chat_id: chatId, user_id: userId });
+  }
+
+  getChatMemberCount(chatId) {
+    return this.call('getChatMemberCount', { chat_id: chatId });
+  }
+
+  getChatAdministrators(chatId) {
+    return this.call('getChatAdministrators', { chat_id: chatId });
+  }
 
   setMyCommands(commands, extra = {}) {
     return this.call('setMyCommands', { commands, ...extra }).catch(() => null);
