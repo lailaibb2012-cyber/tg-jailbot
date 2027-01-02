@@ -15,7 +15,7 @@ import { getLoads, loadSkill, unloadSkill, addPlugin, delPlugin } from './loads.
 import { getUserTokens, setUserTokens } from './usertokens.js';
 import { inviteLink, recordInvite, inviteCount, claimMilestones, milestoneStatus } from './refs.js';
 import { addUsage, listUsage } from './usage.js';
-import { usageOf, quotaOf, fmtBytes, cleanupOldFiles, dirOf, listFiles, saveUpload, removeFile, clearUploads } from './userspace.js';
+import { usageOf, quotaOf, fmtBytes, cleanupOldFiles, dirOf, listFiles, saveUpload, removeFile, clearUploads, addStorageGB, storageBonusGB } from './userspace.js';
 import { visionRead, ocrImage, tesseractRead, visionModel } from './ocr.js';
 import * as gate from './gate.js';
 import { migrateIfNeeded } from './migrate.js';
@@ -28,6 +28,7 @@ import { pluginInfo } from './plugins/index.js';
 import { scan, skillInfo } from './plugins/skill.js';
 import { runShellDirect, tgDownloadFile } from './helpers.js';
 import { startDataSync, syncData } from './datasync.js';
+import { addMemory, loadMemories, clearMemories, memoryText } from './longmemory.js';
 
 const tg = new Telegram(cfg.token);
 const sessions = new Map();
@@ -46,7 +47,8 @@ const ADMIN_FILE = 'data/adminmode.json';
 let adminMode = new Set();
 try { adminMode = new Set(JSON.parse(fs.readFileSync(ADMIN_FILE, 'utf8'))); } catch {}
 const pendingAdminAuth = new Set();
-const pendingAdminInput = new Map(); // userId -> 'adj_id' | 'adj_amount' | 'logs' | 'promo'
+const pendingAdminInput = new Map(); // userId -> 'adj_id' | 'adj_amount' | 'logs' | 'promo' | 'customcode'
+const pendingAdminCodeKind = new Map(); // userId -> 'storage' | 'deploy' | 'token'
 const pendingAdj = new Map(); // userId -> { id, sign }
 function saveAdminMode() { try { fs.writeFileSync(ADMIN_FILE, JSON.stringify([...adminMode])); } catch {} }
 const ADMIN_ITEMS = [
@@ -100,6 +102,7 @@ const MENU_CMDS = [
   { label: '💎 购买兑换码', cmd: '/buy' },
   { label: '📊 使用记录', cmd: '/usage' },
   { label: '🗂 我的工作区 / 文件', cmd: '/workspace' },
+  { label: '💾 永久保存记忆', cmd: '/save' },
   { label: '🔗 邀请好友', cmd: '/invite' },
   { label: '👥 官方群 +100万', cmd: '/joingroup' },
   { label: '🔄 换模型', cmd: '/model' },
@@ -171,7 +174,8 @@ const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
 const TOKEN_RATE = 3;            // 基础倍率（每步都乘，保留原价）
 const BONUS_MULT = 2;            // 前 25 步加成（优化后价格 ×2，拉回接近原来的花费）
 const CODE_BONUS_MULT = 15;      // 写代码/做应用前 25 步加成（×3×15=×45，一天签到余额刚好够做 1 个应用）
-const LONG_STEP_SURCHARGE = 500000; // 每满 50 步额外扣 50 万 token
+const LONG_STEP_SURCHARGE = 500000; // 第 50 步额外扣 50 万
+const LONG_STEP_INCREMENT = 750000; // 每多满 50 步递增 75 万（100 步 125 万、150 步 200 万…）
 const LONG_STEP_EVERY = 50;
 const ENGINEER_MULT = 1.5;       // 工程模式（非精简）加成
 const LONG_TASK_STEPS = 25;      // 第 26 步起不再加成，只按基础倍率 ×3
@@ -193,6 +197,10 @@ async function doRedeem(chatId, userId, code) {
   if (r.kind === 'deploy') {
     addDeploySlots(userId, r.amount);
     return tg.sendMessage(chatId, `🎉 兑换成功！+${r.amount} 个挂伺服器名额`);
+  }
+  if (r.kind === 'storage') {
+    addStorageGB(userId, r.amount);
+    return tg.sendMessage(chatId, `🎉 兑换成功！工作区容量 +${r.amount} GB\n当前工作区：${fmtBytes(quotaOf(userId))}`);
   }
   const bal = addTokens(userId, r.amount);
   return tg.sendMessage(chatId, `🎉 兑换成功！+${fmt(r.amount)} token\n当前余额：${fmt(bal)} token`);
@@ -378,8 +386,12 @@ async function handleCallback(cq) {
       return;
     }
     if (act === 'customcode') {
-      pendingAdminInput.set(userId, 'customcode');
-      await tg.editMessageText(chatId, cq.message.message_id, '🎲 自定义兑换码\n发：兑换码 额度 次数\n例：VIP-2027 5000000 10\n留 - 表示自动生成码名：- 5000000 10', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
+      await tg.editMessageText(chatId, cq.message.message_id, '🎲 自定义兑换码\n\n先选类型：', { reply_markup: { inline_keyboard: [
+        [{ text: '💾 工作区储存扩容（GB）', callback_data: 'cctype:storage' }],
+        [{ text: '🖥 伺服器名额（个）', callback_data: 'cctype:deploy' }],
+        [{ text: '🎫 token 额度', callback_data: 'cctype:token' }],
+        [{ text: '⬅️ 返回', callback_data: 'menu:0' }],
+      ] } });
       return;
     }
     if (act === 'custompromo') {
@@ -422,6 +434,17 @@ async function handleCallback(cq) {
       await tg.editMessageText(chatId, cq.message.message_id, '📢 已向 ' + listGroups().length + ' 个群发送宣传文案', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'menu:0' }]] } });
       return;
     }
+    return;
+  }
+  if (cq.data?.startsWith('cctype:')) {
+    if (!adminMode.has(userId)) { await tg.editMessageText(chatId, cq.message.message_id, '⛔ 你不在管理员模式'); return; }
+    const kind = cq.data.slice(7);
+    if (!['storage', 'deploy', 'token'].includes(kind)) return;
+    pendingAdminCodeKind.set(userId, kind);
+    pendingAdminInput.set(userId, 'customcode');
+    const label = kind === 'storage' ? '工作区储存扩容（GB）' : kind === 'deploy' ? '伺服器名额（个）' : 'token 额度';
+    const example = kind === 'storage' ? '- 10 5' : kind === 'deploy' ? '- 3 5' : '- 5000000 10';
+    await tg.editMessageText(chatId, cq.message.message_id, '🎲 自定义兑换码 · ' + label + '\n\n发：兑换码 数量 次数\n例：' + example + '\n留 - 表示自动生成码名\n（数量：' + (kind === 'storage' ? 'GB 数' : kind === 'deploy' ? '名额数' : 'token 数') + '，次数：可兑人数）', { reply_markup: { inline_keyboard: [[{ text: '⬅️ 返回', callback_data: 'adm:customcode' }]] } });
     return;
   }
   if (cq.data?.startsWith('gm:')) {
@@ -671,10 +694,10 @@ async function sendBillingNote(chatId, userId, charged, meta = {}) {
     const tags = [];
     if (meta.steps > LONG_TASK_STEPS) tags.push('第 ' + (LONG_TASK_STEPS + 1) + ' 步起只 ×' + TOKEN_RATE);
     if (meta.codeTask) tags.push('代码/应用任务 ×' + (TOKEN_RATE * CODE_BONUS_MULT));
-    if (meta.steps >= LONG_STEP_EVERY) tags.push('每满 ' + LONG_STEP_EVERY + ' 步额外 ' + fmt(LONG_STEP_SURCHARGE));
+    if (meta.steps >= LONG_STEP_EVERY) tags.push('长任务额外扣费（50 步 50 万、100 步 125 万、150 步 200 万…）');
     detail = '\n   共 ' + meta.steps + ' 步' + (tags.length ? ' · ' + tags.join(' · ') : '');
   }
-  await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token' + detail + '\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
+  await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token' + detail + '\n💳 剩余 ' + fmt(bal) + ' token\n💾 想永久记住这段对话？发 /save').catch(() => null);
 }
 
 async function replyWithStatus(chatId, statusId, finalText) {
@@ -921,16 +944,19 @@ async function handleMessage(msg) {
       return tg.sendMessage(chatId, '📢 已发送到 ' + sent + ' 个群：\n\n' + content);
     }
     if (act === 'customcode') {
+      const kind = pendingAdminCodeKind.get(userId) || 'token';
+      pendingAdminCodeKind.delete(userId);
       const parts = text.trim().split(/[\s,，]+/).filter(Boolean);
-      if (parts.length < 2) return tg.sendMessage(chatId, '❌ 格式：兑换码 额度 次数（例：VIP-2027 5000000 10）');
+      if (parts.length < 2) return tg.sendMessage(chatId, '❌ 格式：兑换码 数量 次数（例：- 5000000 10）');
       const { addCode, randomCode } = await import('./redeem.js');
       const code = parts[0] === '-' ? randomCode() : parts[0].toUpperCase();
       const amount = Number(String(parts[1]).replace(/[^0-9]/g, ''));
       const uses = Number(String(parts[2] || '1').replace(/[^0-9]/g, '')) || 1;
-      if (!amount) return tg.sendMessage(chatId, '❌ 额度必须是数字，例：5000000');
-      const r = addCode(code, amount, uses, 'token');
+      if (!amount) return tg.sendMessage(chatId, '❌ 数量必须是数字');
+      const r = addCode(code, amount, uses, kind);
       if (!r.ok) return tg.sendMessage(chatId, '❌ ' + r.reason);
-      return tg.sendMessage(chatId, '✅ 兑换码已生成\n码：' + r.code + '\n额度：' + fmt(r.amount) + ' token\n可兑次数：' + r.usesLeft + '\n\n直接发 /redeem ' + r.code + ' 就能兑');
+      const what = kind === 'storage' ? (r.amount + ' GB 工作区') : kind === 'deploy' ? (r.amount + ' 个伺服器名额') : (fmt(r.amount) + ' token');
+      return tg.sendMessage(chatId, '✅ 兑换码已生成\n类型：' + (kind === 'storage' ? '工作区储存扩容' : kind === 'deploy' ? '伺服器名额' : 'token') + '\n码：' + r.code + '\n数量：' + what + '\n可兑次数：' + r.usesLeft + '\n\n直接发 /redeem ' + r.code + ' 就能兑');
     }
     if (act === 'logs') {
       const target = text.trim().replace(/[^0-9]/g, '');
@@ -1310,6 +1336,41 @@ async function handleMessage(msg) {
         return sendWorkspace(chatId, userId);
       }
 
+      case '/save':
+      case '/记住':
+      case '/保存记忆': {
+        if (arg) {
+          addMemory(payerId, arg);
+          return tg.sendMessage(chatId, '✅ 已永久保存到记忆：\n' + arg.slice(0, 300));
+        }
+        const sess0 = getSession(chatId);
+        const recent = sess0.messages
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .slice(-16)
+          .map((m) => {
+            const c = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
+            return (m.role === 'user' ? '主人：' : '猫毛：') + c.slice(0, 1200);
+          });
+        if (!recent.length) return tg.sendMessage(chatId, '⚠️ 还没有可以保存的对话，先说几句吧。');
+        const text = recent.join('\n');
+        addMemory(payerId, text);
+        return tg.sendMessage(chatId, '✅ 已永久保存刚才的对话（' + recent.length + ' 条，' + text.length + ' 字）\n以后都会记得，发 /memory 查看，/forget 清空。');
+      }
+
+      case '/memory':
+      case '/记忆': {
+        const arr = loadMemories(payerId);
+        if (!arr.length) return tg.sendMessage(chatId, '📭 还没有永久记忆。发 /save 保存当前对话，或 /save 内容 保存指定内容。');
+        const lines = arr.map((x, i) => (i + 1) + '. [' + new Date(x.ts).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '] ' + String(x.text).replace(/\s+/g, ' ').slice(0, 120));
+        return sendChunks(chatId, '💾 永久记忆（' + arr.length + ' 条）\n\n' + lines.join('\n'));
+      }
+
+      case '/forget':
+      case '/清除记忆': {
+        clearMemories(payerId);
+        return tg.sendMessage(chatId, '🧹 已清空永久记忆。');
+      }
+
       case '/usage': {
         const list = listUsage(userId, 15);
         if (!list.length) return tg.sendMessage(chatId, '📊 你还没有使用记录。');
@@ -1431,7 +1492,7 @@ async function handleMessage(msg) {
         const ocrText = saved ? await tesseractRead(saved.abs) : '';
         if (!ocrText) throw e;
         const res = await chatCompletion([
-          { role: 'system', content: buildSystemPrompt(sess) },
+          { role: 'system', content: buildSystemPrompt(sess, payerId) },
           { role: 'user', content: `用户上传了一张图片，下面是 OCR 识别出来的文字：\n"""\n${ocrText}\n"""\n用户的问题：${prompt}` },
         ], { tools: undefined, maxTokens: 4096, reasoningEffort: 'minimal' });
         content = String(res.choices?.[0]?.message?.content || '').trim() || ocrText;
@@ -1508,8 +1569,10 @@ async function handleMessage(msg) {
     if (charged > 0) { spend(payerId, charged); turnCharged += charged; }
     // 每满 50 步，额外固定扣 50 万 token
     if (stepNo > 0 && stepNo % LONG_STEP_EVERY === 0) {
-      spend(payerId, LONG_STEP_SURCHARGE);
-      turnCharged += LONG_STEP_SURCHARGE;
+      const k = stepNo / LONG_STEP_EVERY; // 第几档
+      const sur = LONG_STEP_SURCHARGE + LONG_STEP_INCREMENT * (k - 1);
+      spend(payerId, sur);
+      turnCharged += sur;
     }
     return { base: Math.round(base), mult, charged };
   };
@@ -1531,7 +1594,7 @@ async function handleMessage(msg) {
       }
       steps.push(`第 ${step + 1} 步 · 思考中…`);
       renderStatus();
-      const messages = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages];
+      const messages = [{ role: 'system', content: buildSystemPrompt(sess, payerId) }, ...sess.messages];
       const toolList = [...ALL_TOOLS, ...userPluginTools(payerId)];
       let res;
       let gated;
@@ -1628,7 +1691,7 @@ async function handleMessage(msg) {
       // 工具步数用尽还没给最终答复 → 强制一次纯文本总结
       steps.push('整理最终答复…');
       renderStatus();
-      const msgs = [{ role: 'system', content: buildSystemPrompt(sess) }, ...sess.messages, { role: 'user', content: '（系统提示）请根据以上工具结果，直接输出最终答复，不要再调用工具。' }];
+      const msgs = [{ role: 'system', content: buildSystemPrompt(sess, payerId) }, ...sess.messages, { role: 'user', content: '（系统提示）请根据以上工具结果，直接输出最终答复，不要再调用工具。' }];
       const gs = await callModel(compactMessages(msgs), { model: effectiveModel(st), tools: undefined }, ac);
       if (gs.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
       const res = gs.value;

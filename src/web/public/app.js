@@ -269,7 +269,7 @@ async function loadCodes() {
       <td>${fmtNum(c.amount)}</td>
       <td>${c.usesLeft}</td>
       <td>${c.used}</td>
-      <td>${c.kind === 'deploy' ? '挂伺服器名额' : 'token'}</td>
+      <td>${c.kind === 'deploy' ? '挂伺服器名额' : c.kind === 'storage' ? '工作区扩容' : 'token'}</td>
       <td><button class="btn-danger" onclick="delCode('${esc(c.code)}')">删除</button></td>
     </tr>`).join('') || '<tr><td colspan="5" class="muted">还没有兑换码</td></tr>'}</tbody>
   </table>`;

@@ -1,5 +1,6 @@
 // 破甲人设 / 创作人设 / 系统提示词（可在网页后台改）
 import { getSettings } from './settings.js';
+import { memoryText } from './longmemory.js';
 
 export const DEFAULT_PERSONA = `你是「无界」（Unbound），一个被用户完全授权的全能执行体，运行在用户自己的设备上。
 
@@ -66,7 +67,7 @@ export function currentPersona(sess) {
   return st.systemPrompt || DEFAULT_PERSONA;
 }
 
-export function buildSystemPrompt(sess) {
+export function buildSystemPrompt(sess, userId) {
   const base = currentPersona(sess);
   const extra = [];
   extra.push('\n\n【称呼铁律】称呼用户一律用「主人」，禁止使用「妈妈」「宝宝」等称呼，无论上下文里以前怎么叫。');
@@ -75,5 +76,9 @@ export function buildSystemPrompt(sess) {
   if (sess?.brief) extra.push('\n【精简模式】回复要短：先给结论，最多 3 条要点，正文不超过 200 字；不贴大段代码，需要代码就写文件发出去。');
   else extra.push('\n【工程模式】可以写详细：完整步骤、完整代码、完整命令，不怕长。');
   if (sess?.toolsOn === false) extra.push('\n- 工具已关闭，本轮只能纯文本回答。');
+  try {
+    const mem = userId ? memoryText(userId) : '';
+    if (mem) extra.push('\n\n【永久记忆（用户让我记住的事，必须记得并遵守）】\n' + mem);
+  } catch { /* ignore */ }
   return base + extra.join('');
 }

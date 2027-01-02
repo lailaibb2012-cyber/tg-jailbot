@@ -1,4 +1,4 @@
-// 每个用户的独立工作区（默认 1GB）
+// 每个用户的独立工作区（默认 3GB）
 import fs from 'node:fs';
 import path from 'node:path';
 import { cfg } from './config.js';
@@ -25,8 +25,30 @@ export function usageOf(userId) {
   return total;
 }
 
+// 每用户额外扩容（GB），存在 data/storage.json
+const STORAGE_FILE = path.join(cfg.dataDir, 'storage.json');
+function loadStorage() { try { return JSON.parse(fs.readFileSync(STORAGE_FILE, 'utf8')); } catch { return {}; } }
+function saveStorage(o) {
+  const tmp = STORAGE_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(o, null, 2), 'utf8');
+  fs.renameSync(tmp, STORAGE_FILE);
+}
+
+export function storageBonusGB(userId) {
+  const o = loadStorage();
+  return Number(o[String(userId)] || 0);
+}
+
+export function addStorageGB(userId, gb) {
+  const o = loadStorage();
+  const k = String(userId);
+  o[k] = Math.max(0, Number(o[k] || 0) + Number(gb || 0));
+  saveStorage(o);
+  return o[k];
+}
+
 export function quotaOf(userId) {
-  return cfg.userSpaceQuota;
+  return cfg.userSpaceQuota + storageBonusGB(userId) * 1024 * 1024 * 1024;
 }
 
 export function fmtBytes(n) {

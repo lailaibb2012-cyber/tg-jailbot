@@ -36,7 +36,7 @@ export const cfg = {
   dataDir: path.join(ROOT, 'data'),
   workDir: process.env.WORK_DIR || path.join(ROOT, 'data', 'work'),
   userSpaceRoot: process.env.USER_SPACE_ROOT || path.join(ROOT, 'data', 'userspace'),
-  userSpaceQuota: num(process.env.USER_SPACE_QUOTA, 1024 * 1024 * 1024),
+  userSpaceQuota: num(process.env.USER_SPACE_QUOTA, 3 * 1024 * 1024 * 1024),
 
   token: process.env.TELEGRAM_BOT_TOKEN || '',
   apiBase: process.env.TELEGRAM_API_BASE || 'https://api.telegram.org',

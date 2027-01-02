@@ -17,8 +17,9 @@ export function addCode(code, amount, uses = 1, kind = 'token') {
   const c = String(code || '').trim().toUpperCase();
   if (!c) return { ok: false, reason: '兑换码不能为空' };
   if (!(Number(amount) > 0)) return { ok: false, reason: '额度必须是正数' };
-  upsertCode(c, Number(amount), Math.max(1, Math.round(Number(uses) || 1)), kind === 'deploy' ? 'deploy' : 'token');
-  return { ok: true, code: c, amount: Math.round(Number(amount)), usesLeft: Math.max(1, Math.round(Number(uses) || 1)), kind };
+  const k = ['deploy', 'storage'].includes(kind) ? kind : 'token';
+  upsertCode(c, Number(amount), Math.max(1, Math.round(Number(uses) || 1)), k);
+  return { ok: true, code: c, amount: Math.round(Number(amount)), usesLeft: Math.max(1, Math.round(Number(uses) || 1)), kind: k };
 }
 
 export function delCode(code) {
