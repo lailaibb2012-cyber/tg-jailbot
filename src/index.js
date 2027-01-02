@@ -163,8 +163,14 @@ function buyMenu() {
 }
 
 const BUSY = '⚠️ 伺服器繁忙，请稍后再试。';
-const TOKEN_RATE = 3;
-const OVERDRAFT = 1000000; // 最多可透支 1,000,000 token // 计费倍率（对外不展示倍率）
+const TOKEN_RATE = 3;            // 基础倍率（每步都乘，保留原价）
+const BONUS_MULT = 2;            // 前 25 步加成（优化后价格 ×2，拉回接近原来的花费）
+const ENGINEER_MULT = 1.5;       // 工程模式（非精简）加成
+const LONG_TASK_STEPS = 25;      // 第 26 步起不再加成，只按基础倍率 ×3
+const CACHE_DISCOUNT = 0.2;      // 缓存命中部分按 0.2x 计费
+const TOOL_FLOOR = 10000;        // 工具任务保底
+const TASK_CAP = 10000000;       // 单任务封顶
+const OVERDRAFT = 1000000;       // 最多可透支 1,000,000 token
 
 const getSession = (chatId) => {
   if (!sessions.has(chatId)) sessions.set(chatId, new Session(chatId));
@@ -472,10 +478,18 @@ function ensureOverseasNote(text) {
   return t;
 }
 
-function chargeStep(userId, tokens) {
-  if (!tokens) return;
-  const n = Math.round(tokens * TOKEN_RATE);
-  if (n > 0) spend(userId, n);
+// 写代码 / 做应用类任务：不加成，只按基础倍率 ×3（比普通任务省一半）
+const CODE_TASK_RE = /(应用|app|软件|程序|代码|源码|脚本|网站|网页|apk|android|html|css|javascript|python|接口|api|插件|小工具|游戏|计算器|记账|待办|简历|博客|系统|工具)/i;
+
+// 统计一段消息的 token 数（新增输入用）
+function tokensOfMsgs(msgs) {
+  let n = 0;
+  for (const m of msgs) {
+    const c = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
+    n += estimateTokens(c);
+    if (m.tool_calls) n += estimateTokens(JSON.stringify(m.tool_calls));
+  }
+  return n;
 }
 
 // 压缩较早的工具输出，控制上下文长度（长任务不会越跑越慢）
@@ -500,9 +514,16 @@ async function callModel(messages, opts, ac) {
   return { value: r.value };
 }
 
-async function sendBillingNote(chatId, userId, charged) {
+async function sendBillingNote(chatId, userId, charged, meta = {}) {
   const bal = getUser(userId).balance;
-  await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
+  let detail = '';
+  if (meta.steps) {
+    const tags = [];
+    if (meta.steps > LONG_TASK_STEPS) tags.push('第 ' + (LONG_TASK_STEPS + 1) + ' 步起只 ×' + TOKEN_RATE);
+    if (meta.codeTask) tags.push('代码/应用任务仅 ×' + TOKEN_RATE);
+    detail = '\n   共 ' + meta.steps + ' 步' + (tags.length ? ' · ' + tags.join(' · ') : '');
+  }
+  await tg.sendMessage(chatId, '💰 本次任务扣除 ' + fmt(charged) + ' token' + detail + '\n💳 剩余 ' + fmt(bal) + ' token').catch(() => null);
 }
 
 async function replyWithStatus(chatId, statusId, finalText) {
@@ -881,6 +902,9 @@ async function handleMessage(msg) {
           '',
           '上传的图片 / 文档 / 语音 / 视频会自动存到工作区 uploads/，并提示保存位置。',
           '发图片会直接读图：图片文字用 OCR，画面内容用视觉模型。',
+          '',
+          '💡 计费：只算每步新增内容（不再重复收历史）。',
+          '普通任务前 25 步 ×3×2，第 26 步起只 ×3；写代码/做应用任务全程只 ×3；生图 15 万/张。',
         ].join('\n'));
       }
 
@@ -1187,7 +1211,7 @@ async function handleMessage(msg) {
       sess.messages.push({ role: 'assistant', ts: Date.now(), content });
       sess.save();
       await sendChunks(chatId, content);
-      const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE);
+      const used = Math.round((estimateTokens(prompt + content) + 1200) * TOKEN_RATE * BONUS_MULT);
       spend(userId, used);
       addUsage(userId, { tokens: used, note: '[图片] ' + prompt });
       await sendBillingNote(chatId, userId, used);
@@ -1225,12 +1249,35 @@ async function handleMessage(msg) {
   let usedTools = false;
   const t0 = Date.now();
   let ok = true;
-  const charge = (tokens) => {
-    if (!tokens) return;
-    const n = Math.round(tokens * TOKEN_RATE);
-    if (n > 0) { spend(userId, n); turnCharged += n; }
-  };
   let answered = false;
+  let stepNo = 0;          // 已调用模型的次数
+  let billedTokens = 0;    // 已计费的消息 token 总量（只对新增部分收费）
+  const isCodeTask = CODE_TASK_RE.test(text);
+  // 增量计费：只算这一步新增的输入 + 输出，再乘倍率
+  const billStep = (res, { first = false } = {}) => {
+    stepNo++;
+    const usage = res?.usage || {};
+    const cur = tokensOfMsgs(sess.messages);
+    let base = 0;
+    if (first) {
+      const prompt = Number(usage.prompt_tokens) || 0;
+      const cached = Number(usage.prompt_tokens_details?.cached_tokens) || 0;
+      if (prompt > 0) base += Math.max(0, prompt - cached) + cached * CACHE_DISCOUNT;
+      else base += 5000 + cur; // 接口没返回 usage 时兜底
+    } else {
+      base += Math.max(0, cur - billedTokens);
+    }
+    billedTokens = cur;
+    base += Number(usage.completion_tokens) || 0;
+    let mult = TOKEN_RATE;
+    if (stepNo <= LONG_TASK_STEPS && !isCodeTask) {
+      mult = TOKEN_RATE * BONUS_MULT * (sess.brief ? 1 : ENGINEER_MULT);
+    }
+    const charged = Math.round(base * mult);
+    usedTokens += Math.round(base);
+    if (charged > 0) { spend(userId, charged); turnCharged += charged; }
+    return { base: Math.round(base), mult, charged };
+  };
   try {
     const st = getSettings();
     for (let step = 0; step < cfg.maxSteps; step++) {
@@ -1275,7 +1322,7 @@ async function handleMessage(msg) {
         return;
       }
       res = gated.value;
-      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
+      billStep(res, { first: stepNo === 0 });
       if (getSettings().useBackup && turnCharged >= BACKUP_TASK_CAP) {
         ok = false;
         if (statusId) await tg.deleteMessage(chatId, statusId);
@@ -1292,7 +1339,7 @@ async function handleMessage(msg) {
         const g2 = await callModel(compactMessages(messages), { model: effectiveModel(st), tools: toolList, reasoningEffort: 'minimal', maxTokens: 4096 }, ac);
         if (g2.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
         res = g2.value;
-        if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
+        billStep(res);
         choice = res.choices[0].message;
         calls = choice.tool_calls || [];
       }
@@ -1350,7 +1397,7 @@ async function handleMessage(msg) {
       const gs = await callModel(compactMessages(msgs), { model: effectiveModel(st), tools: undefined }, ac);
       if (gs.busy) { ok = false; sess.save(); if (statusId) await tg.deleteMessage(chatId, statusId); await sendChunks(chatId, '⏳ 当前排队人数较多，任务进度已保留。点下面按钮继续。', { reply_markup: { inline_keyboard: [[{ text: '▶️ 继续', callback_data: 'continue' }]] } }); return; }
       const res = gs.value;
-      if (res.usage?.total_tokens) { usedTokens += res.usage.total_tokens; charge(res.usage.total_tokens); }
+      billStep(res);
       const content = String(res.choices[0].message.content || '').trim();
       if (content) {
         sess.messages.push({ role: 'assistant', ts: Date.now(), content });
@@ -1370,21 +1417,16 @@ async function handleMessage(msg) {
       }
     }
 
-    if (!usedTokens) usedTokens = estimateTokens(text) + estimateTokens(sess.messages.at(-1)?.content || '');
-    let baseCharge = Math.round(usedTokens * TOKEN_RATE);
-    if (!sess.brief) baseCharge = Math.round(baseCharge * 1.5);
-    let bill = usedTools && baseCharge < 100000 ? 100000 : baseCharge;
-    if (imageCount > 0) {
-      bill = imageCount * 150000;
-      const diff = bill - turnCharged;
-      if (ok) {
-        if (diff > 0) spend(userId, diff);
-        else if (diff < 0) addTokens(userId, -diff);
-      }
-    }
+    let bill = turnCharged;
+    if (usedTools && bill < TOOL_FLOOR) bill = TOOL_FLOOR;
+    if (imageCount > 0) bill = imageCount * 150000;
+    if (bill > TASK_CAP) bill = TASK_CAP;
     if (ok) {
+      const diff = bill - turnCharged;
+      if (diff > 0) spend(userId, diff);
+      else if (diff < 0) addTokens(userId, -diff);
       addUsage(userId, { tokens: bill, note: text });
-      await sendBillingNote(chatId, userId, bill);
+      await sendBillingNote(chatId, userId, bill, { steps: stepNo, codeTask: isCodeTask });
     }
   } catch (e) {
     if (ac.signal.aborted) {
