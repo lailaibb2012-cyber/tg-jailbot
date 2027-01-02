@@ -117,8 +117,12 @@ export class Telegram {
 
   getMe() { return this.call('getMe'); }
 
-  setMyCommands(commands) {
-    return this.call('setMyCommands', { commands }).catch(() => null);
+  setMyCommands(commands, extra = {}) {
+    return this.call('setMyCommands', { commands, ...extra }).catch(() => null);
+  }
+
+  deleteMyCommands(extra = {}) {
+    return this.call('deleteMyCommands', extra).catch(() => null);
   }
 }
 

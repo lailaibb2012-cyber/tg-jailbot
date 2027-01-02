@@ -854,8 +854,12 @@ async function handleMessage(msg) {
         if (!gPayer) {
           return tg.sendMessage(chatId, '⚠️ 本群还没绑定帐号，先发：\n/bind — 绑定自己的帐号\n/bindgroup — 绑定群组余额（用 /redeem 充值）');
         }
+        if (garg) {
+          // /ask 你的问题 —— 直接把问题带在指令里，最稳（群里 privacy 模式也能收到）
+          return handleMessage({ ...msg, text: garg, __groupAsk: true, __payerId: gPayer });
+        }
         pendingGroupAsk.set(String(chatId), { userId: String(userId), ts: Date.now() });
-        return tg.sendMessage(chatId, '🎙 请你说话（下一条消息会发给机器人）');
+        return tg.sendMessage(chatId, '🎙 请你说话\n\n① 直接回复这条消息说出你的问题\n② 或者发：/ask 你的问题\n\n（机器人没关 privacy 模式时，普通群聊消息收不到）');
       }
       if (gcmd === '/lockgroup' && (cfg.adminUsers.includes(userId) || !cfg.allowedUsers.length)) {
         await tg.setChatPermissions(chatId, { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }).catch(() => null);
@@ -865,13 +869,15 @@ async function handleMessage(msg) {
     }
     // 非指令：只有「请你说话」的那个人能触发机器人，其他群聊一律忽略
     const ask = pendingGroupAsk.get(String(chatId));
-    if (ask && String(ask.userId) === String(userId) && text) {
+    const askFresh = ask && (Date.now() - ask.ts < 10 * 60 * 1000);
+    if (askFresh && String(ask.userId) === String(userId) && text) {
       pendingGroupAsk.delete(String(chatId));
       const gi = getGroup(chatId) || {};
       const gPayer = gi.groupMode ? ('g:' + chatId) : (gi.payerId ? String(gi.payerId) : null);
       if (!gPayer) return tg.sendMessage(chatId, '⚠️ 本群还没绑定帐号，先发 /bind 或 /bindgroup');
       return handleMessage({ ...msg, __groupAsk: true, __payerId: gPayer });
     }
+    if (ask && !askFresh) pendingGroupAsk.delete(String(chatId));
     return; // 普通群聊：不触发机器人
   }
 
@@ -1670,6 +1676,24 @@ async function main() {
     { command: 'model', description: '切换模型' },
     { command: 'help', description: '帮助' },
   ]);
+  // 群组专用指令菜单（在群里输入 / 时显示）
+  await tg.setMyCommands([
+    { command: 'ask', description: '和机器人说话（/ask 你的问题）' },
+    { command: 'bind', description: '绑定个人帐号（扣该帐号 token）' },
+    { command: 'bindgroup', description: '绑定群组余额（用兑换码充值）' },
+    { command: 'redeem', description: '给群组或绑定帐号充 token' },
+    { command: 'groupinfo', description: '查看本群绑定和余额' },
+    { command: 'unbind', description: '解除本群绑定' },
+  ], { scope: { type: 'all_group_chats' } });
+  await tg.setMyCommands([
+    { command: 'ask', description: '和机器人说话（/ask 你的问题）' },
+    { command: 'bind', description: '绑定个人帐号（扣该帐号 token）' },
+    { command: 'bindgroup', description: '绑定群组余额（用兑换码充值）' },
+    { command: 'redeem', description: '给群组或绑定帐号充 token' },
+    { command: 'groupinfo', description: '查看本群绑定和余额' },
+    { command: 'unbind', description: '解除本群绑定' },
+    { command: 'lockgroup', description: '设为仅管理员可发言（管理员）' },
+  ], { scope: { type: 'all_chat_administrators' } });
 
   try { migrateIfNeeded(); } catch (e) { console.error('[migrate]', e.message); }
   try { const pn = importPending(); if (pn) console.log('[codes] 从网页导入兑换码', pn, '个'); } catch (e) { console.error('[codes]', e.message); }
